@@ -219,6 +219,8 @@ const TUNE = {
   yawSign: 1,
   pitchSign: 1,
   driftAdaptRate: 0,
+  rescueAfterMs: 0,
+  stableMotionDeg: 0.25,
 };
 
 console.log('[headctl]');
@@ -366,6 +368,57 @@ console.log('[headctl]');
   }
   r = ctlDr2.update(mk(20, 0), 300);
   check('no drift adapt while deflected', Math.abs(r.dYaw - 20) < 0.5, 'dYaw=' + r.dYaw);
+
+  // —— 状态事件与偏向指示 ——
+  const ctlEv = createHeadController(TUNE);
+  ctlEv.calibrate(mk(0, 0));
+  r = ctlEv.update(mk(20, 0), 100); // 触发并锁定
+  check('locked shows offAxis', r.offAxis === 'left' && !r.armed && r.event === null);
+  r = ctlEv.update(mk(12, 0), 200); // 仍在中立区外(12 > 8.25)
+  check('still locked, offAxis live', r.offAxis === 'left' && !r.armed);
+  r = ctlEv.update(mk(2, 0), 300); // 回正
+  check('recentered event fires', r.event === 'recentered' && r.armed && r.offAxis === null);
+  r = ctlEv.update(mk(2, 0), 400);
+  check('event only once', r.event === null && r.armed);
+
+  // —— 卡死自愈:锁定超时 + 头部停稳 => 以当前姿态重建基准 ——
+  const ctlRes = createHeadController(Object.assign({}, TUNE, { rescueAfterMs: 400 }));
+  ctlRes.calibrate(mk(0, 0));
+  r = ctlRes.update(mk(20, 0), 100); // 触发并锁定(lockedAt=100)
+  check('rescue: step locks', r.step && !r.armed);
+  r = ctlRes.update(mk(20, 0), 300); // 停在 20°,未到超时
+  check('rescue: not yet', r.event === null && !r.armed);
+  r = ctlRes.update(mk(20, 0), 520); // 超时且稳定 => 自愈
+  check('rescue fires', r.event === 'rescued' && r.armed && Math.abs(r.dYaw) < 1e-9, 'dYaw=' + r.dYaw);
+  r = ctlRes.update(mk(20, 0), 600); // 新基准 = 20°:不再触发
+  check('rescue rebased baseline', !r.step && r.dir === null);
+  r = ctlRes.update(mk(40, 0), 700); // 相对新基准 +20 => left
+  check('rescue: play continues from new center', r.step && r.dir === 'left');
+
+  // 自愈不打断移动中的头(运动量大时不触发)
+  const ctlRes2 = createHeadController(Object.assign({}, TUNE, { rescueAfterMs: 200, alpha: 1 }));
+  ctlRes2.calibrate(mk(0, 0));
+  ctlRes2.update(mk(20, 0), 0);
+  let moved = 12;
+  let rescuedWhileMoving = false;
+  for (let i = 1; i <= 10; i += 1) {
+    moved = moved === 12 ? 28 : 12; // 头一直大幅晃动
+    const rr = ctlRes2.update(mk(moved, 0), i * 100);
+    if (rr.event === 'rescued') {
+      rescuedWhileMoving = true;
+    }
+  }
+  check('rescue waits for stillness', !rescuedWhileMoving);
+
+  // holdUntilCenter 场景不触发自愈(由用户正常回正解锁)
+  const ctlRes3 = createHeadController(Object.assign({}, TUNE, { rescueAfterMs: 200 }));
+  ctlRes3.calibrate(mk(0, 0));
+  ctlRes3.holdUntilCenter();
+  r = ctlRes3.update(mk(20, 0), 5000);
+  r = ctlRes3.update(mk(20, 0), 9000); // 停稳且远超超时,但 lockedAt=0 不自愈
+  check('no rescue after holdUntilCenter', r.event === null && !r.armed);
+  r = ctlRes3.update(mk(2, 0), 9100);
+  check('holdUntilCenter still unlocks by recenter', r.event === 'recentered' && r.armed);
 }
 
 // ---------- 5. 重力向量法(真实四元数) ----------

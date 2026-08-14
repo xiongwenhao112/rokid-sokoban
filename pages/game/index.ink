@@ -101,6 +101,7 @@ export default {
     headDir: '',
     headYawText: '+00',
     headPitchText: '+00',
+    recenterState: '',      // '' | need(请回正) | done(已回正)
     winMoves: '000',
     winPushes: '000',
   },
@@ -116,6 +117,7 @@ export default {
     this.calibSamples = [];
     this.probeTimer = null;
     this.probeHits = 0;
+    this.recenterTimer = null;
 
     // 读取已学习的上下方向(首次"低头校准"的结果)
     let storedSign = 0;
@@ -171,6 +173,10 @@ export default {
     if (this.winTimer) {
       clearTimeout(this.winTimer);
       this.winTimer = null;
+    }
+    if (this.recenterTimer) {
+      clearTimeout(this.recenterTimer);
+      this.recenterTimer = null;
     }
     this.cancelCalibration();
     this.cancelProbe();
@@ -258,13 +264,43 @@ export default {
       this.stepDir(r.dir);
     }
 
+    // 回正引导:状态事件立即反馈,不节流
+    if (r.event === 'rescued') {
+      this.setRecenterState('done');
+      this.setData({ statusText: '已自动校准' });
+    } else if (r.event === 'recentered') {
+      this.setRecenterState('done');
+    } else if (!r.armed && this.data.recenterState !== 'need') {
+      this.setRecenterState('need');
+    }
+
     if (now - this.lastHudAt >= HUD_MS) {
       this.lastHudAt = now;
+      const meterDir = r.offAxis || r.dir;
       this.setData({
-        headDir: r.dir ? DIR_LABEL[r.dir] : '',
+        headDir: meterDir ? DIR_LABEL[meterDir] : '',
         headYawText: formatDelta(r.dYaw),
         headPitchText: formatDelta(r.dPitch),
       });
+    }
+  },
+
+  // 回正引导状态:need = 请回正;done = 已回正(短暂显示后消失)
+  setRecenterState(state) {
+    if (this.recenterTimer) {
+      clearTimeout(this.recenterTimer);
+      this.recenterTimer = null;
+    }
+    if (this.data.recenterState !== state) {
+      this.setData({ recenterState: state });
+    }
+    if (state === 'done') {
+      this.recenterTimer = setTimeout(() => {
+        this.recenterTimer = null;
+        if (this.data.recenterState === 'done') {
+          this.setData({ recenterState: '' });
+        }
+      }, 900);
     }
   },
 
@@ -364,6 +400,7 @@ export default {
   },
 
   enterPlay(message) {
+    this.setRecenterState('');
     this.setData({
       phase: 'play',
       statusText:
@@ -508,6 +545,7 @@ export default {
   handleWin() {
     const game = this.game;
     const isLast = this.data.levelIndex + 1 >= LEVELS.length;
+    this.setRecenterState('');
     this.setData({
       phase: isLast ? 'clear' : 'win',
       winMoves: pad3(game.moves),
@@ -698,6 +736,14 @@ export default {
     </view>
 
     <view class="status-row">
+      <view
+        class="recenter-chip {{ recenterState === 'done' ? 'recenter-chip-done' : '' }}"
+        ink:if="{{ mode === 'head' && phase === 'play' && recenterState }}"
+      >
+        <text class="recenter-text {{ recenterState === 'done' ? 'recenter-text-done' : '' }}">
+          {{ recenterState === 'done' ? '已回正' : '请回正' }}
+        </text>
+      </view>
       <view class="deadlock-chip" ink:if="{{ deadlock }}">
         <text class="deadlock-text">DEADLOCK</text>
       </view>
@@ -1039,6 +1085,31 @@ export default {
   align-items: center;
   gap: 8px;
   height: 18px;
+}
+
+.recenter-chip {
+  display: flex;
+  align-items: center;
+  padding: 0 6px;
+  border: 1px solid var(--g48);
+  border-radius: 4px;
+  height: 15px;
+}
+
+.recenter-chip-done {
+  border-color: var(--g100);
+  background-color: var(--g12);
+}
+
+.recenter-text {
+  font-family: sans-serif;
+  font-size: 10px;
+  font-weight: 500;
+  color: var(--g72);
+}
+
+.recenter-text-done {
+  color: var(--g100);
 }
 
 .deadlock-chip {
