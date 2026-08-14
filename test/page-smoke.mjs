@@ -105,6 +105,35 @@ check('query level start', page.data.levelNo === '03' && page.data.levelName ===
 page.onLoad({ level: 99 });
 check('bad query level falls back', page.data.levelNo === '01');
 
+// ---- 头控模式:校准倒计时流程(Node 无传感器,手动切到 head 模式驱动) ----
+page.onLoad({});
+page.data.mode = 'head';
+
+e = key('Enter');
+page.onKeyUp(e);
+check('head start enters calib', page.data.phase === 'calib' && e.prevented);
+check('countdown starts at 3', page.data.countdownText === '3');
+
+e = key('Enter'); // 倒计时期间输入被忽略
+page.onKeyUp(e);
+check('input ignored during calib', page.data.phase === 'calib' && e.prevented);
+
+await sleep(1150);
+check('countdown ticks to 2', page.data.countdownText === '2');
+
+await sleep(2200); // 累计约 3.3s
+check('calib finishes into play', page.data.phase === 'play');
+check('calib done hint', page.data.statusText.indexOf('校准完成') === 0);
+
+// 游戏中单击 => 2 秒重新校准
+e = key('Enter');
+page.onKeyUp(e);
+check('recenter enters calib at 2', page.data.phase === 'calib' && page.data.countdownText === '2');
+
+// 校准中切后台 => 回到开始页
+page.onHide();
+check('hide during calib returns to ready', page.data.phase === 'ready');
+
 // 生命周期清理不抛错
 page.onHide();
 page.onShow();

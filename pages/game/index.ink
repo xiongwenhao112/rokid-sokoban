@@ -32,6 +32,7 @@ import {
 import {
   quatToEulerDeg,
   createHeadController,
+  averageEuler,
   DIR_DELTA,
 } from '../../lib/headctl.js';
 
@@ -41,6 +42,9 @@ const MAX_CELL = 34;
 const SENSOR_HZ = 60;
 const HUD_MS = 150;
 const UNDO_LIMIT = 200;
+const CALIB_SECONDS_START = 3;    // 开局校准倒计时(秒)
+const CALIB_SECONDS_RECENTER = 2; // 游戏中重新校准倒计时(秒)
+const CALIB_SAMPLE_MAX = 240;     // 校准期间姿态采样上限
 const KEY_ORDER = ['up', 'right', 'down', 'left'];
 
 const DIR_LABEL = {
@@ -70,7 +74,8 @@ function formatDelta(value) {
 
 export default {
   data: {
-    phase: 'boot',          // boot | ready | play | win | clear
+    phase: 'boot',          // boot | ready | calib | play | win | clear
+    countdownText: '3',
     mode: 'head',           // head | keys
     levelIndex: 0,
     levelName: '',
@@ -102,6 +107,8 @@ export default {
     this.lastEuler = null;
     this.lastHudAt = 0;
     this.winTimer = null;
+    this.calibTimer = null;
+    this.calibSamples = [];
     this.headCtl = createHeadController();
 
     let startLevel = 0;
@@ -118,7 +125,7 @@ export default {
       phase: 'ready',
       mode: sensorReady ? 'head' : 'keys',
       statusText: sensorReady
-        ? '保持正视前方,单击镜腿开始并校准'
+        ? '单击镜腿开始,随后进入校准倒计时'
         : '未检测到姿态传感器,已切换按键模式,单击开始',
     });
   },
@@ -133,6 +140,13 @@ export default {
 
   onHide() {
     this.stopSensor();
+    if (this.data.phase === 'calib') {
+      this.cancelCalibration();
+      this.setData({
+        phase: 'ready',
+        statusText: '单击镜腿开始,随后进入校准倒计时',
+      });
+    }
   },
 
   onUnload() {
@@ -140,6 +154,7 @@ export default {
       clearTimeout(this.winTimer);
       this.winTimer = null;
     }
+    this.cancelCalibration();
     this.disposeSensor();
   },
 
@@ -157,10 +172,15 @@ export default {
       sensor.addEventListener('error', () => {
         this.stopSensor();
         this.sensor = null;
+        const wasCalibrating = this.data.phase === 'calib';
+        this.cancelCalibration();
         this.setData({
           mode: 'keys',
           statusText: '姿态传感器出错,已切换按键模式',
         });
+        if (wasCalibrating) {
+          this.enterPlay('姿态传感器出错,已切换按键模式:前滑前进 · 后滑转向 · 单击撤销');
+        }
       });
       sensor.start();
       this.sensor = sensor;
@@ -196,6 +216,13 @@ export default {
     }
     this.lastEuler = euler;
 
+    if (this.data.phase === 'calib') {
+      if (this.calibSamples.length < CALIB_SAMPLE_MAX) {
+        this.calibSamples.push(euler);
+      }
+      return;
+    }
+
     if (this.data.phase !== 'play' || this.data.mode !== 'head') {
       return;
     }
@@ -216,14 +243,55 @@ export default {
     }
   },
 
-  recenter() {
-    if (this.lastEuler) {
-      this.headCtl.calibrate(this.lastEuler);
-      this.setData({ statusText: '已重新校准正视方向' });
-    } else {
-      this.headCtl.reset();
-      this.setData({ statusText: '等待姿态数据,稍后自动校准' });
+  // 带倒计时的校准:提示目视前方,期间持续采样,结束时用平均姿态做基准
+  beginCalibration(seconds) {
+    this.cancelCalibration();
+    this.calibSamples = [];
+    this.calibRemaining = seconds;
+    this.setData({
+      phase: 'calib',
+      countdownText: String(seconds),
+      headDir: '',
+    });
+    this.calibTimer = setInterval(() => {
+      this.calibRemaining -= 1;
+      if (this.calibRemaining >= 1) {
+        this.setData({ countdownText: String(this.calibRemaining) });
+      } else {
+        this.finishCalibration();
+      }
+    }, 1000);
+  },
+
+  cancelCalibration() {
+    if (this.calibTimer) {
+      clearInterval(this.calibTimer);
+      this.calibTimer = null;
     }
+  },
+
+  finishCalibration() {
+    this.cancelCalibration();
+    const baseline = averageEuler(this.calibSamples) || this.lastEuler;
+    if (baseline) {
+      this.headCtl.calibrate(baseline);
+    } else {
+      // 一帧姿态都没到:先复位,进入游戏后首帧自动校准
+      this.headCtl.reset();
+    }
+    this.calibSamples = [];
+    this.enterPlay('校准完成 · 转头/抬头低头移动 · 单击重新校准');
+  },
+
+  enterPlay(message) {
+    this.setData({
+      phase: 'play',
+      statusText:
+        message ||
+        (this.data.mode === 'head'
+          ? '转头/抬头低头移动 · 单击重新校准 · 前滑撤销 · 后滑重开'
+          : '按键模式:前滑前进 · 后滑转向 · 单击撤销'),
+    });
   },
 
   // ---------- 关卡与渲染 ----------
@@ -313,15 +381,10 @@ export default {
 
   startGame() {
     if (this.data.mode === 'head') {
-      this.recenter();
+      this.beginCalibration(CALIB_SECONDS_START);
+    } else {
+      this.enterPlay();
     }
-    this.setData({
-      phase: 'play',
-      statusText:
-        this.data.mode === 'head'
-          ? '转头/抬头低头移动 · 单击重新校准 · 前滑撤销 · 后滑重开'
-          : '按键模式:前滑前进 · 后滑转向 · 单击撤销',
-    });
   },
 
   stepDir(dir) {
@@ -397,7 +460,8 @@ export default {
     } else {
       this.loadLevel(next);
     }
-    this.startGame();
+    // 关卡间沿用现有校准基准,不重复倒计时;需要时单击随时重新校准
+    this.enterPlay();
   },
 
   rotateFacing(clockwise) {
@@ -420,6 +484,14 @@ export default {
       if (code === 'Enter') {
         event.preventDefault();
         this.startGame();
+      }
+      return;
+    }
+
+    if (phase === 'calib') {
+      // 校准倒计时期间忽略输入,保持头部稳定
+      if (code === 'Enter') {
+        event.preventDefault();
       }
       return;
     }
@@ -447,7 +519,7 @@ export default {
     if (mode === 'head') {
       if (code === 'Enter') {
         event.preventDefault();
-        this.recenter();
+        this.beginCalibration(CALIB_SECONDS_RECENTER);
       } else if (code === 'ArrowUp') {
         event.preventDefault();
         this.undoMove();
@@ -553,6 +625,16 @@ export default {
         <text class="panel-line" ink:if="{{ mode === 'keys' }}">按键模式 · 前滑前进 · 后滑转向 · 单击撤销</text>
         <view class="panel-divider"></view>
         <text class="panel-action">{{ statusText }}</text>
+      </view>
+    </view>
+
+    <view class="overlay" ink:if="{{ phase === 'calib' }}">
+      <view class="panel">
+        <text class="panel-kicker">CALIBRATING</text>
+        <text class="calib-count">{{ countdownText }}</text>
+        <text class="panel-line">请目视前方,保持头部不动</text>
+        <view class="panel-divider"></view>
+        <text class="panel-action">校准完成后自动开始</text>
       </view>
     </view>
 
@@ -918,6 +1000,14 @@ export default {
 .panel-title {
   font-family: sans-serif;
   font-size: 22px;
+  font-weight: 500;
+  color: var(--g100);
+}
+
+.calib-count {
+  font-family: monospace;
+  font-size: 44px;
+  line-height: 48px;
   font-weight: 500;
   color: var(--g100);
 }

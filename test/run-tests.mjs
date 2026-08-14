@@ -15,6 +15,7 @@ import {
   quatToEulerDeg,
   wrapDeg,
   createHeadController,
+  averageEuler,
 } from '../lib/headctl.js';
 
 let passed = 0;
@@ -170,6 +171,25 @@ console.log('[euler]');
   check('wrap 350 => -10', wrapDeg(350) === -10);
   check('wrap -190 => 170', wrapDeg(-190) === 170);
   check('bad quat => null', quatToEulerDeg([0, 0, 1]) === null && quatToEulerDeg(null) === null);
+
+  // 校准采样平均
+  const avg = averageEuler([
+    { yaw: 10, pitch: 4 },
+    { yaw: 20, pitch: 6 },
+  ]);
+  check('averageEuler simple mean', Math.abs(avg.yaw - 15) < 1e-9 && Math.abs(avg.pitch - 5) < 1e-9);
+
+  const wrapAvg = averageEuler([
+    { yaw: 179, pitch: 0 },
+    { yaw: -179, pitch: 0 },
+  ]);
+  check('averageEuler wraps at 180', Math.abs(Math.abs(wrapAvg.yaw) - 180) < 1e-6, 'yaw=' + wrapAvg.yaw);
+
+  check('averageEuler empty => null', averageEuler([]) === null && averageEuler(null) === null);
+  check(
+    'averageEuler skips bad samples',
+    Math.abs(averageEuler([null, { yaw: 8, pitch: 2 }, {}]).yaw - 8) < 1e-9
+  );
 }
 
 // ---------- 4. 头控状态机 ----------
