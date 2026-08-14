@@ -13,6 +13,7 @@ import {
 } from '../lib/sokoban.js';
 import {
   quatToEulerDeg,
+  quatToPose,
   wrapDeg,
   createHeadController,
   averageEuler,
@@ -156,7 +157,7 @@ console.log('[engine]');
   ]), 1, 1));
 }
 
-// ---------- 3. 欧拉角换算 ----------
+// ---------- 3. 姿态换算 ----------
 console.log('[euler]');
 {
   const e0 = quatToEulerDeg([0, 0, 0, 1]);
@@ -171,6 +172,9 @@ console.log('[euler]');
   check('wrap 350 => -10', wrapDeg(350) === -10);
   check('wrap -190 => 170', wrapDeg(-190) === 170);
   check('bad quat => null', quatToEulerDeg([0, 0, 1]) === null && quatToEulerDeg(null) === null);
+
+  const p0 = quatToPose([0, 0, 0, 1]);
+  check('identity pose up=(0,0,1)', Math.abs(p0.up.z - 1) < 1e-9 && Math.abs(p0.up.x) < 1e-9);
 
   // 校准采样平均
   const avg = averageEuler([
@@ -191,6 +195,12 @@ console.log('[euler]');
   ]);
   check('averageEuler roll wraps at 180', Math.abs(Math.abs(rollWrapAvg.roll) - 180) < 1e-6, 'roll=' + rollWrapAvg.roll);
 
+  const avgUp = averageEuler([
+    { yaw: 0, pitch: 0, up: { x: 0, y: 1, z: 0 } },
+    { yaw: 0, pitch: 0, up: { x: 0.02, y: 0.98, z: 0 } },
+  ]);
+  check('averageEuler averages up vector', !!avgUp.up && avgUp.up.y > 0.99, JSON.stringify(avgUp.up));
+
   check('averageEuler empty => null', averageEuler([]) === null && averageEuler(null) === null);
   check(
     'averageEuler skips bad samples',
@@ -201,74 +211,84 @@ console.log('[euler]');
 // ---------- 4. 头控状态机 ----------
 console.log('[headctl]');
 {
-  const mk = (yaw, pitch, roll = 0) => ({ roll, pitch, yaw });
+  const mk = (yaw, pitch, roll = 0) => ({ roll, pitch, yaw }); // 无 up => 走欧拉回退通道
 
-  // 默认单步模式:偏转一次走一步,回中后才能再走
+  // —— 严格单步 + 归位门 ——
   const ctl = createHeadController({ alpha: 1 }); // alpha=1 关闭平滑便于断言
-  ctl.calibrate(mk(100, 0)); // 基准 yaw=100
+  ctl.calibrate(mk(100, 0));
 
   let r = ctl.update(mk(100, 0), 0);
-  check('centered => no dir', r.dir === null && !r.step);
+  check('centered => armed, no dir', r.dir === null && !r.step && r.armed);
 
-  r = ctl.update(mk(120, 0), 100); // +20° 超过 15° 阈值 => left
-  check('yaw+ => left step', r.dir === 'left' && r.step);
+  r = ctl.update(mk(120, 0), 100); // +20° 超过 15° => left,并锁定
+  check('yaw+ => left step & lock', r.dir === 'left' && r.step && !r.armed);
 
-  r = ctl.update(mk(120, 0), 300); // 保持偏转:单步模式不连走
-  check('held, no auto-walk', r.dir === 'left' && !r.step);
+  r = ctl.update(mk(120, 0), 300);
+  check('held, no auto-walk', !r.step);
 
-  r = ctl.update(mk(120, 0), 5000); // 保持再久也不连走
-  check('held long, still no auto-walk', r.dir === 'left' && !r.step);
+  r = ctl.update(mk(120, 0), 5000);
+  check('held long, still no auto-walk', !r.step);
 
-  r = ctl.update(mk(104, 0), 5100); // 4° < 15*0.55=8.25 => 回中解锁
-  check('release resets', r.dir === null && !r.step);
+  r = ctl.update(mk(80, 0), 5100); // 未归位直接摆到反向(-20°)
+  check('flip without recenter blocked', !r.step && !r.armed);
 
-  r = ctl.update(mk(120, 0), 5200); // 回中后再次偏转 => 再走一步
+  r = ctl.update(mk(70, 0), 5150); // 反向压得更深也不触发
+  check('deep flip still blocked', !r.step && !r.armed);
+
+  r = ctl.update(mk(100, -20), 5200); // 未归位就低头,同样不触发
+  check('vertical while locked blocked', !r.step && !r.armed);
+
+  r = ctl.update(mk(102, 3), 5300); // 双轴都回中立区 => 解锁
+  check('recenter unlocks', r.armed && r.dir === null && !r.step);
+
+  r = ctl.update(mk(100, 14), 5400); // 解锁后抬头 => up
+  check('vertical fires after recenter', r.dir === 'up' && r.step);
+
+  ctl.update(mk(100, 2), 5500); // 归位
+  r = ctl.update(mk(100, -14), 5600); // 低头 => down
+  check('down after recenter', r.dir === 'down' && r.step);
+
+  ctl.update(mk(100, 1), 5700); // 归位
+  r = ctl.update(mk(120, 0), 5800); // 再次向左 => 又走一步
   check('re-entry steps again', r.dir === 'left' && r.step);
 
-  r = ctl.update(mk(104, 0), 5300);
-  r = ctl.update(mk(100, -14), 5400); // 垂直 -14 超过 12 => down
-  check('pitch- => down step', r.dir === 'down' && r.step);
-
-  r = ctl.update(mk(100, 14), 5500); // 反向直接切换 => up 并立即触发
-  check('flip to up steps immediately', r.dir === 'up' && r.step);
-
-  // 连走模式(显式开启 repeatMs)
+  // —— 连走模式(显式开启 repeatMs)——
   const ctlRep = createHeadController({ alpha: 1, repeatMs: 520 });
   ctlRep.calibrate(mk(100, 0));
   r = ctlRep.update(mk(120, 0), 100);
-  check('repeat mode: entry step', r.dir === 'left' && r.step);
+  check('repeat mode: entry step', r.step);
   r = ctlRep.update(mk(120, 0), 300);
-  check('repeat mode: not yet', r.dir === 'left' && !r.step);
-  r = ctlRep.update(mk(120, 0), 700); // 700-100 >= 520 => 连发
-  check('repeat mode: fires after interval', r.dir === 'left' && r.step);
+  check('repeat mode: not yet', !r.step);
+  r = ctlRep.update(mk(120, 0), 700); // 700-100 >= 520
+  check('repeat mode: fires after interval', r.step && r.dir === 'left');
 
-  // 垂直双通道:roll 通道(真机竖直佩戴,基线约 90°)
+  // —— 欧拉回退:roll 通道(样本无 up 向量,基线约 90°)——
   const ctlR = createHeadController({ alpha: 1 });
   ctlR.calibrate(mk(0, 0, 90));
   r = ctlR.update(mk(0, 0, 104), 0); // Δroll=+14 => up
-  check('roll channel drives up', r.dir === 'up' && r.step, 'dPitch=' + r.dPitch);
-  r = ctlR.update(mk(0, 0, 96), 100); // 6° < 6.6 => 回中
-  check('roll channel releases', r.dir === null && !r.step);
+  check('fallback roll drives up', r.dir === 'up' && r.step, 'dPitch=' + r.dPitch);
+  r = ctlR.update(mk(0, 0, 96), 100); // 6° < 6.6 => 归位
+  check('fallback roll releases', r.armed && r.dir === null);
   r = ctlR.update(mk(0, 0, 76), 200); // Δroll=-14 => down
-  check('roll channel drives down', r.dir === 'down' && r.step);
+  check('fallback roll drives down', r.dir === 'down' && r.step);
 
-  // 双通道取幅度大的
+  // —— 欧拉回退:双通道取幅度大的 ——
   const ctlD = createHeadController({ alpha: 1 });
   ctlD.calibrate(mk(0, 0, 0));
-  r = ctlD.update(mk(0, 13, 5), 0); // |pitch|13 > |roll|5 => pitch 通道 => up
-  check('pitch dominates when larger', r.dir === 'up' && r.step);
+  r = ctlD.update(mk(0, 13, 5), 0);
+  check('fallback pitch dominates', r.dir === 'up' && r.step);
   const ctlD2 = createHeadController({ alpha: 1 });
   ctlD2.calibrate(mk(0, 0, 0));
-  r = ctlD2.update(mk(0, 3, -20), 0); // |roll|20 > |pitch|3 => roll 通道 => down
-  check('roll dominates when larger', r.dir === 'down' && r.step);
+  r = ctlD2.update(mk(0, 3, -20), 0);
+  check('fallback roll dominates', r.dir === 'down' && r.step);
 
-  // 主导轴:左右 vs 垂直,取归一化比例大的
+  // —— 主导轴:左右 vs 垂直,取归一化比例大的 ——
   const ctl2 = createHeadController({ alpha: 1 });
   ctl2.calibrate(mk(0, 0));
   r = ctl2.update(mk(30, 13), 0); // yaw 30/15=2.0 vs 垂直 13/12≈1.08 => left
   check('dominant axis wins', r.dir === 'left' && r.step);
 
-  // yaw 环绕:基准 179,当前 -175 => wrap(+6) 不触发;-160 => wrap(+21) 触发 left
+  // —— yaw 环绕 ——
   const ctl3 = createHeadController({ alpha: 1 });
   ctl3.calibrate(mk(179, 0));
   r = ctl3.update(mk(-175, 0), 0);
@@ -276,26 +296,84 @@ console.log('[headctl]');
   r = ctl3.update(mk(-160, 0), 100);
   check('yaw wrap crosses 180', r.dir === 'left' && r.step, 'dYaw=' + r.dYaw);
 
-  // 符号翻转配置
+  // —— 符号翻转 ——
   const ctl4 = createHeadController({ alpha: 1, yawSign: -1, pitchSign: -1 });
   ctl4.calibrate(mk(0, 0));
   r = ctl4.update(mk(20, 0), 0);
   check('yawSign flip', r.dir === 'right' && r.step);
+  ctl4.update(mk(2, 0), 50); // 归位
   r = ctl4.update(mk(0, 20), 100);
   check('pitchSign flip', r.dir === 'down' && r.step);
 
-  // pitchSign 对 roll 通道同样生效
   const ctlRS = createHeadController({ alpha: 1, pitchSign: -1 });
   ctlRS.calibrate(mk(0, 0, 90));
   r = ctlRS.update(mk(0, 0, 104), 0); // +14 * -1 => down
   check('pitchSign applies to roll channel', r.dir === 'down' && r.step);
 
-  // 未校准时首帧自动校准
+  // —— 未校准时首帧自动校准 ——
   const ctl5 = createHeadController({ alpha: 1 });
   r = ctl5.update(mk(55, 5), 0);
   check('auto calibrate first frame', ctl5.isCalibrated() && r.dir === null);
   r = ctl5.update(mk(75, 5), 100);
   check('auto calibrated baseline works', r.dir === 'left' && r.step);
+}
+
+// ---------- 5. 重力向量法(真实四元数) ----------
+console.log('[gravity]');
+{
+  // Hamilton 乘法,[x,y,z,w] 存储;qmul(a,b) 表示先转 b 再转 a(R = Ra·Rb)
+  function qmul(a, b) {
+    const [x1, y1, z1, w1] = a;
+    const [x2, y2, z2, w2] = b;
+    return [
+      w1 * x2 + x1 * w2 + y1 * z2 - z1 * y2,
+      w1 * y2 - x1 * z2 + y1 * w2 + z1 * x2,
+      w1 * z2 + x1 * y2 - y1 * x2 + z1 * w2,
+      w1 * w2 - x1 * x2 - y1 * y2 - z1 * z2,
+    ];
+  }
+  function qaxis(ax, ay, az, deg) {
+    const h = (deg * Math.PI) / 360;
+    const s = Math.sin(h);
+    return [ax * s, ay * s, az * s, Math.cos(h)];
+  }
+
+  const q0 = qaxis(1, 0, 0, 90); // 竖直佩戴基准位(设备绕 x 轴 90°)
+  const pose0 = quatToPose(q0);
+  check('worn pose up = device y', Math.abs(pose0.up.y - 1) < 1e-9, JSON.stringify(pose0.up));
+
+  const g = createHeadController({ alpha: 1 });
+  g.calibrate(pose0);
+
+  // 纯左右转头(绕世界竖直轴 30°):垂直信号必须为 0,水平触发
+  let r = g.update(quatToPose(qmul(qaxis(0, 0, 1, 30), q0)), 0);
+  check('pure yaw keeps vertical 0', Math.abs(r.dPitch) < 1e-6, 'dPitch=' + r.dPitch);
+  check('pure yaw triggers horizontal', (r.dir === 'left' || r.dir === 'right') && r.step);
+
+  r = g.update(pose0, 100); // 归位
+  check('gravity recenter unlocks', r.armed && r.dir === null);
+
+  // 纯抬头低头(绕设备横轴 ±20°):垂直信号 ≈ ±20,yaw 不受影响
+  r = g.update(quatToPose(qaxis(1, 0, 0, 110)), 200); // 90+20
+  check('pitch magnitude ~20', Math.abs(Math.abs(r.dPitch) - 20) < 0.5, 'dPitch=' + r.dPitch);
+  check('pitch triggers vertical', (r.dir === 'up' || r.dir === 'down') && r.step);
+  check('pitch leaves yaw ~0', Math.abs(r.dYaw) < 1.0, 'dYaw=' + r.dYaw);
+  const firstVertDir = r.dir;
+
+  g.update(pose0, 300); // 归位
+  r = g.update(quatToPose(qaxis(1, 0, 0, 70)), 400); // 90-20 反向
+  check('opposite pitch flips dir', r.step && (r.dir === 'up' || r.dir === 'down') && r.dir !== firstVertDir);
+
+  g.update(pose0, 500); // 归位
+  // 歪头(绕设备自身 z 轴 20°,耳朵向肩膀):垂直信号应被投影剔除
+  r = g.update(quatToPose(qmul(q0, qaxis(0, 0, 1, 20))), 600);
+  check('ear tilt gives no vertical', Math.abs(r.dPitch) < 1e-6, 'dPitch=' + r.dPitch);
+
+  // 设备平放(up ≈ 设备 z):俯仰轴退化,自动回退欧拉通道
+  const flat = createHeadController({ alpha: 1 });
+  flat.calibrate(quatToPose([0, 0, 0, 1]));
+  r = flat.update({ yaw: 0, pitch: 14, roll: 0, up: { x: 0, y: 0, z: 1 } }, 0);
+  check('flat pose falls back to euler', r.dir === 'up' && r.step, 'dPitch=' + r.dPitch);
 }
 
 console.log('');

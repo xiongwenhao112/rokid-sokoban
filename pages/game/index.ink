@@ -30,7 +30,7 @@ import {
   hasDeadlockedBox,
 } from '../../lib/sokoban.js';
 import {
-  quatToEulerDeg,
+  quatToPose,
   createHeadController,
   averageEuler,
   DIR_DELTA,
@@ -104,7 +104,7 @@ export default {
     this.game = null;
     this.undoStack = [];
     this.sensor = null;
-    this.lastEuler = null;
+    this.lastPose = null;
     this.lastHudAt = 0;
     this.winTimer = null;
     this.calibTimer = null;
@@ -210,15 +210,15 @@ export default {
     if (!sensor || !sensor.quaternion) {
       return;
     }
-    const euler = quatToEulerDeg(Array.from(sensor.quaternion));
-    if (!euler) {
+    const pose = quatToPose(Array.from(sensor.quaternion));
+    if (!pose) {
       return;
     }
-    this.lastEuler = euler;
+    this.lastPose = pose;
 
     if (this.data.phase === 'calib') {
       if (this.calibSamples.length < CALIB_SAMPLE_MAX) {
-        this.calibSamples.push(euler);
+        this.calibSamples.push(pose);
       }
       return;
     }
@@ -228,7 +228,7 @@ export default {
     }
 
     const now = Date.now();
-    const r = this.headCtl.update(euler, now);
+    const r = this.headCtl.update(pose, now);
     if (r.step && r.dir) {
       this.stepDir(r.dir);
     }
@@ -272,7 +272,7 @@ export default {
 
   finishCalibration() {
     this.cancelCalibration();
-    const baseline = averageEuler(this.calibSamples) || this.lastEuler;
+    const baseline = averageEuler(this.calibSamples) || this.lastPose;
     if (baseline) {
       this.headCtl.calibrate(baseline);
     } else {
