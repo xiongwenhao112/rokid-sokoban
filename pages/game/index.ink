@@ -87,8 +87,10 @@ function formatDelta(value) {
 
 export default {
   data: {
-    phase: 'boot',          // boot | ready | calib | play | win | clear
-    countdownText: '3',
+    phase: 'boot',          // boot | ready | calib | probe | play | win | clear
+    introShow: false,       // 玩法介绍面板(ready/calib/probe 全程复用同一块面板)
+    introAction: '',        // 面板底部动作行(单击开始 / 校准倒计时 / 低头提示)
+    introHint: '',          // 面板底部辅助小字
     mode: 'head',           // head | keys
     levelIndex: 0,
     levelName: '',
@@ -109,7 +111,8 @@ export default {
     headDir: '',
     headYawText: '+00',
     headPitchText: '+00',
-    guideKind: '',          // '' | need(引导回正) | done(已回正/已自动校准,短暂显示)
+    guideShow: false,       // 顶部回正引导横幅是否可见(JS 计算,模板零逻辑)
+    guideDone: false,       // done 态(已回正/已自动校准,短暂显示)
     guideText: '',
     guideTri: '',           // 回正指示方向:left/right/up/down
     winMoves: '000',
@@ -128,6 +131,7 @@ export default {
     this.probeTimer = null;
     this.probeHits = 0;
     this.guideTimer = null;
+    this.calibInBanner = false;
 
     // 读取已学习的上下方向(首次"低头校准"的结果)
     let storedSign = 0;
@@ -153,9 +157,12 @@ export default {
     this.setData({
       phase: 'ready',
       mode: sensorReady ? 'head' : 'keys',
-      statusText: sensorReady
-        ? '单击镜腿开始,随后进入校准倒计时'
-        : '未检测到姿态传感器,已切换按键模式,单击开始',
+      statusText: '',
+      introShow: true,
+      introAction: sensorReady ? '单击镜腿开始' : '单击开始(按键模式)',
+      introHint: sensorReady
+        ? '上下反了?此页后滑重置方向校准'
+        : '未检测到姿态传感器,已自动切换按键模式',
     });
   },
 
@@ -172,9 +179,14 @@ export default {
     if (this.data.phase === 'calib' || this.data.phase === 'probe') {
       this.cancelCalibration();
       this.cancelProbe();
+      this.showGuide('', '', '');
+      this.calibInBanner = false;
       this.setData({
         phase: 'ready',
-        statusText: '单击镜腿开始,随后进入校准倒计时',
+        statusText: '',
+        introShow: true,
+        introAction: '单击镜腿开始',
+        introHint: '上下反了?此页后滑重置方向校准',
       });
     }
   },
@@ -300,23 +312,27 @@ export default {
   },
 
   // 顶部回正引导:need = 引导回正(常显);done = 完成确认(0.9 秒后消失)
+  // 横幅节点常驻渲染,这里只切换数据;kind 为 '' 表示隐藏
   showGuide(kind, text, tri) {
     if (this.guideTimer) {
       clearTimeout(this.guideTimer);
       this.guideTimer = null;
     }
+    const show = kind !== '';
+    const done = kind === 'done';
     if (
-      this.data.guideKind !== kind ||
+      this.data.guideShow !== show ||
+      this.data.guideDone !== done ||
       this.data.guideText !== text ||
       this.data.guideTri !== tri
     ) {
-      this.setData({ guideKind: kind, guideText: text, guideTri: tri });
+      this.setData({ guideShow: show, guideDone: done, guideText: text, guideTri: tri });
     }
-    if (kind === 'done') {
+    if (done) {
       this.guideTimer = setTimeout(() => {
         this.guideTimer = null;
-        if (this.data.guideKind === 'done') {
-          this.setData({ guideKind: '', guideText: '', guideTri: '' });
+        if (this.data.guideDone) {
+          this.setData({ guideShow: false, guideDone: false, guideText: '', guideTri: '' });
         }
       }, 900);
     }
@@ -324,18 +340,34 @@ export default {
 
   // 带倒计时的校准:提示目视前方,期间持续采样,结束时用平均姿态做基准
   beginCalibration(seconds) {
+    const fromPlay = this.data.phase === 'play';
     this.cancelCalibration();
+    this.showGuide('', '', '');
     this.calibSamples = [];
     this.calibRemaining = seconds;
-    this.setData({
-      phase: 'calib',
-      countdownText: String(seconds),
-      headDir: '',
-    });
+    this.calibInBanner = fromPlay;
+    if (fromPlay) {
+      // 游戏中重新校准:不弹面板打断画面,用顶部横幅倒计时
+      this.setData({ phase: 'calib', headDir: '' });
+      this.showGuide('need', '校准中 ' + seconds + ' · 请目视前方', '');
+    } else {
+      // 开始流程:在玩法介绍面板内原地倒计时
+      this.setData({
+        phase: 'calib',
+        headDir: '',
+        introShow: true,
+        introAction: '校准中 ' + seconds + ' · 请目视前方,保持不动',
+        introHint: '',
+      });
+    }
     this.calibTimer = setInterval(() => {
       this.calibRemaining -= 1;
       if (this.calibRemaining >= 1) {
-        this.setData({ countdownText: String(this.calibRemaining) });
+        if (this.calibInBanner) {
+          this.showGuide('need', '校准中 ' + this.calibRemaining + ' · 请目视前方', '');
+        } else {
+          this.setData({ introAction: '校准中 ' + this.calibRemaining + ' · 请目视前方,保持不动' });
+        }
       } else {
         this.finishCalibration();
       }
@@ -360,6 +392,14 @@ export default {
     }
     this.calibSamples = [];
 
+    // 游戏中横幅式重新校准:直接回到游戏并给完成反馈
+    if (this.calibInBanner) {
+      this.calibInBanner = false;
+      this.enterPlay('已重新校准');
+      this.showGuide('done', '校准完成', '');
+      return;
+    }
+
     // 首次使用且未学习过上下方向:进入一次性"低头校准"
     if (this.data.mode === 'head' && !this.storedSign && baseline) {
       this.beginProbe();
@@ -372,8 +412,15 @@ export default {
 
   beginProbe() {
     this.cancelProbe();
+    this.showGuide('', '', '');
     this.probeHits = 0;
-    this.setData({ phase: 'probe', statusText: '' });
+    this.setData({
+      phase: 'probe',
+      statusText: '',
+      introShow: true,
+      introAction: '请低头看向地面',
+      introHint: '首次使用确定上下方向,只做一次;检测到低头后自动开始',
+    });
     this.probeTimer = setTimeout(() => {
       this.probeTimer = null;
       if (this.data.phase !== 'probe') {
@@ -421,6 +468,9 @@ export default {
     this.showGuide('', '', '');
     this.setData({
       phase: 'play',
+      introShow: false,
+      introAction: '',
+      introHint: '',
       statusText:
         message ||
         (this.data.mode === 'head'
@@ -627,7 +677,7 @@ export default {
           wx.removeStorageSync(SIGN_STORE_KEY);
         } catch (_error) {}
         this.storedSign = 0;
-        this.setData({ statusText: '上下方向已重置,开始后将重新低头校准' });
+        this.setData({ introHint: '已重置方向校准,开始后将重新低头检测' });
       }
       return;
     }
@@ -760,46 +810,30 @@ export default {
       <text class="status-text">{{ statusText }}</text>
     </view>
 
-    <view class="guide-wrap" ink:if="{{ mode === 'head' && phase === 'play' && guideKind }}">
-      <view class="guide-banner {{ guideKind === 'done' ? 'guide-banner-done' : '' }}">
-        <view class="guide-dir" ink:if="{{ guideTri }}">
+    <view class="guide-wrap">
+      <view class="guide-banner {{ guideShow ? 'guide-on' : '' }} {{ guideDone ? 'guide-banner-done' : '' }}">
+        <view class="guide-dir">
           <view class="gd-core"></view>
-          <view class="gd-tick gd-{{ guideTri }}"></view>
+          <view class="gd-tick gd-left {{ guideTri === 'left' ? 'gd-lit' : '' }}"></view>
+          <view class="gd-tick gd-right {{ guideTri === 'right' ? 'gd-lit' : '' }}"></view>
+          <view class="gd-tick gd-up {{ guideTri === 'up' ? 'gd-lit' : '' }}"></view>
+          <view class="gd-tick gd-down {{ guideTri === 'down' ? 'gd-lit' : '' }}"></view>
         </view>
         <text class="guide-text">{{ guideText }}</text>
       </view>
     </view>
 
-    <view class="overlay" ink:if="{{ phase === 'ready' }}">
+    <view class="overlay" ink:if="{{ introShow }}">
       <view class="panel">
         <text class="panel-kicker">HEAD-CONTROLLED SOKOBAN</text>
         <text class="panel-title">推箱子</text>
-        <text class="panel-line" ink:if="{{ mode === 'head' }}">左右转头 移动左右 · 抬头低头 移动上下</text>
-        <text class="panel-line" ink:if="{{ mode === 'head' }}">单击镜腿 重新校准 · 前滑撤销 · 后滑重开</text>
-        <text class="panel-line" ink:if="{{ mode === 'head' }}">上下反了?此页后滑可重置方向校准</text>
-        <text class="panel-line" ink:if="{{ mode === 'keys' }}">按键模式 · 前滑前进 · 后滑转向 · 单击撤销</text>
+        <text class="panel-line" ink:if="{{ mode === 'head' }}">转头 / 抬头低头 = 上下左右移动推箱</text>
+        <text class="panel-line" ink:if="{{ mode === 'head' }}">走一步后回正再走,顶部有实时引导</text>
+        <text class="panel-line" ink:if="{{ mode === 'head' }}">单击 重新校准 · 前滑 撤销 · 后滑 重开</text>
+        <text class="panel-line" ink:if="{{ mode === 'keys' }}">前滑 前进 · 后滑 转向 · 单击 撤销</text>
         <view class="panel-divider"></view>
-        <text class="panel-action">{{ statusText }}</text>
-      </view>
-    </view>
-
-    <view class="overlay" ink:if="{{ phase === 'calib' }}">
-      <view class="panel">
-        <text class="panel-kicker">CALIBRATING</text>
-        <text class="calib-count">{{ countdownText }}</text>
-        <text class="panel-line">请目视前方,保持头部不动</text>
-        <view class="panel-divider"></view>
-        <text class="panel-action">校准完成后自动开始</text>
-      </view>
-    </view>
-
-    <view class="overlay" ink:if="{{ phase === 'probe' }}">
-      <view class="panel">
-        <text class="panel-kicker">DIRECTION CHECK</text>
-        <text class="panel-title">低头看向地面</text>
-        <text class="panel-line">首次使用需确认上下方向,只做一次</text>
-        <view class="panel-divider"></view>
-        <text class="panel-action">检测到低头后自动开始</text>
+        <text class="panel-action">{{ introAction }}</text>
+        <text class="panel-hint">{{ introHint }}</text>
       </view>
     </view>
 
@@ -1126,6 +1160,12 @@ export default {
   background-color: rgba(0, 0, 0, 0.88);
   border: 1px solid var(--g72);
   border-radius: 4px;
+  opacity: 0;
+  transition: opacity 150ms;
+}
+
+.guide-on {
+  opacity: 1;
 }
 
 .guide-banner-done {
@@ -1135,7 +1175,7 @@ export default {
 
 .guide-text {
   font-family: sans-serif;
-  font-size: 13px;
+  font-size: 14px;
   font-weight: 500;
   color: var(--g100);
 }
@@ -1163,6 +1203,10 @@ export default {
   width: 4px;
   height: 4px;
   border-radius: 2px;
+  background-color: var(--g24);
+}
+
+.gd-lit {
   background-color: var(--g100);
 }
 
@@ -1248,12 +1292,12 @@ export default {
   color: var(--g100);
 }
 
-.calib-count {
-  font-family: monospace;
-  font-size: 44px;
-  line-height: 48px;
-  font-weight: 500;
-  color: var(--g100);
+.panel-hint {
+  font-family: sans-serif;
+  font-size: 10px;
+  line-height: 14px;
+  color: var(--g48);
+  text-align: center;
 }
 
 .panel-line {
