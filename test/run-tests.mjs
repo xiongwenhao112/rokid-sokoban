@@ -185,6 +185,12 @@ console.log('[euler]');
   ]);
   check('averageEuler wraps at 180', Math.abs(Math.abs(wrapAvg.yaw) - 180) < 1e-6, 'yaw=' + wrapAvg.yaw);
 
+  const rollWrapAvg = averageEuler([
+    { yaw: 0, pitch: 0, roll: 179 },
+    { yaw: 0, pitch: 0, roll: -179 },
+  ]);
+  check('averageEuler roll wraps at 180', Math.abs(Math.abs(rollWrapAvg.roll) - 180) < 1e-6, 'roll=' + rollWrapAvg.roll);
+
   check('averageEuler empty => null', averageEuler([]) === null && averageEuler(null) === null);
   check(
     'averageEuler skips bad samples',
@@ -195,7 +201,9 @@ console.log('[euler]');
 // ---------- 4. 头控状态机 ----------
 console.log('[headctl]');
 {
-  const mk = (yaw, pitch) => ({ roll: 0, pitch, yaw });
+  const mk = (yaw, pitch, roll = 0) => ({ roll, pitch, yaw });
+
+  // 默认单步模式:偏转一次走一步,回中后才能再走
   const ctl = createHeadController({ alpha: 1 }); // alpha=1 关闭平滑便于断言
   ctl.calibrate(mk(100, 0)); // 基准 yaw=100
 
@@ -205,25 +213,59 @@ console.log('[headctl]');
   r = ctl.update(mk(120, 0), 100); // +20° 超过 15° 阈值 => left
   check('yaw+ => left step', r.dir === 'left' && r.step);
 
-  r = ctl.update(mk(120, 0), 300); // 保持,未到 repeatMs
-  check('held, no repeat yet', r.dir === 'left' && !r.step);
+  r = ctl.update(mk(120, 0), 300); // 保持偏转:单步模式不连走
+  check('held, no auto-walk', r.dir === 'left' && !r.step);
 
-  r = ctl.update(mk(120, 0), 700); // 700-100 >= 520 => 连发
-  check('held, repeat fires', r.dir === 'left' && r.step);
+  r = ctl.update(mk(120, 0), 5000); // 保持再久也不连走
+  check('held long, still no auto-walk', r.dir === 'left' && !r.step);
 
-  r = ctl.update(mk(104, 0), 800); // 4° < 15*0.55=8.25 => 回中
+  r = ctl.update(mk(104, 0), 5100); // 4° < 15*0.55=8.25 => 回中解锁
   check('release resets', r.dir === null && !r.step);
 
-  r = ctl.update(mk(100, -14), 900); // pitch -14 超过 12 => down
+  r = ctl.update(mk(120, 0), 5200); // 回中后再次偏转 => 再走一步
+  check('re-entry steps again', r.dir === 'left' && r.step);
+
+  r = ctl.update(mk(104, 0), 5300);
+  r = ctl.update(mk(100, -14), 5400); // 垂直 -14 超过 12 => down
   check('pitch- => down step', r.dir === 'down' && r.step);
 
-  r = ctl.update(mk(100, 14), 1000); // 反向直接切换 => up 并立即触发
+  r = ctl.update(mk(100, 14), 5500); // 反向直接切换 => up 并立即触发
   check('flip to up steps immediately', r.dir === 'up' && r.step);
 
-  // 主导轴:两轴都超阈值时取归一化比例大的
+  // 连走模式(显式开启 repeatMs)
+  const ctlRep = createHeadController({ alpha: 1, repeatMs: 520 });
+  ctlRep.calibrate(mk(100, 0));
+  r = ctlRep.update(mk(120, 0), 100);
+  check('repeat mode: entry step', r.dir === 'left' && r.step);
+  r = ctlRep.update(mk(120, 0), 300);
+  check('repeat mode: not yet', r.dir === 'left' && !r.step);
+  r = ctlRep.update(mk(120, 0), 700); // 700-100 >= 520 => 连发
+  check('repeat mode: fires after interval', r.dir === 'left' && r.step);
+
+  // 垂直双通道:roll 通道(真机竖直佩戴,基线约 90°)
+  const ctlR = createHeadController({ alpha: 1 });
+  ctlR.calibrate(mk(0, 0, 90));
+  r = ctlR.update(mk(0, 0, 104), 0); // Δroll=+14 => up
+  check('roll channel drives up', r.dir === 'up' && r.step, 'dPitch=' + r.dPitch);
+  r = ctlR.update(mk(0, 0, 96), 100); // 6° < 6.6 => 回中
+  check('roll channel releases', r.dir === null && !r.step);
+  r = ctlR.update(mk(0, 0, 76), 200); // Δroll=-14 => down
+  check('roll channel drives down', r.dir === 'down' && r.step);
+
+  // 双通道取幅度大的
+  const ctlD = createHeadController({ alpha: 1 });
+  ctlD.calibrate(mk(0, 0, 0));
+  r = ctlD.update(mk(0, 13, 5), 0); // |pitch|13 > |roll|5 => pitch 通道 => up
+  check('pitch dominates when larger', r.dir === 'up' && r.step);
+  const ctlD2 = createHeadController({ alpha: 1 });
+  ctlD2.calibrate(mk(0, 0, 0));
+  r = ctlD2.update(mk(0, 3, -20), 0); // |roll|20 > |pitch|3 => roll 通道 => down
+  check('roll dominates when larger', r.dir === 'down' && r.step);
+
+  // 主导轴:左右 vs 垂直,取归一化比例大的
   const ctl2 = createHeadController({ alpha: 1 });
   ctl2.calibrate(mk(0, 0));
-  r = ctl2.update(mk(30, 13), 0); // yaw 30/15=2.0 vs pitch 13/12≈1.08 => left
+  r = ctl2.update(mk(30, 13), 0); // yaw 30/15=2.0 vs 垂直 13/12≈1.08 => left
   check('dominant axis wins', r.dir === 'left' && r.step);
 
   // yaw 环绕:基准 179,当前 -175 => wrap(+6) 不触发;-160 => wrap(+21) 触发 left
@@ -241,6 +283,12 @@ console.log('[headctl]');
   check('yawSign flip', r.dir === 'right' && r.step);
   r = ctl4.update(mk(0, 20), 100);
   check('pitchSign flip', r.dir === 'down' && r.step);
+
+  // pitchSign 对 roll 通道同样生效
+  const ctlRS = createHeadController({ alpha: 1, pitchSign: -1 });
+  ctlRS.calibrate(mk(0, 0, 90));
+  r = ctlRS.update(mk(0, 0, 104), 0); // +14 * -1 => down
+  check('pitchSign applies to roll channel', r.dir === 'down' && r.step);
 
   // 未校准时首帧自动校准
   const ctl5 = createHeadController({ alpha: 1 });
