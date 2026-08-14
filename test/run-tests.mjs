@@ -209,12 +209,23 @@ console.log('[euler]');
 }
 
 // ---------- 4. 头控状态机 ----------
+// 测试固定自己的调参,不依赖 HEAD_TUNING 默认值(默认值属于真机手感,可自由调整)
+const TUNE = {
+  alpha: 1,
+  yawTrigger: 15,
+  pitchTrigger: 12,
+  releaseRatio: 0.55,
+  repeatMs: 0,
+  yawSign: 1,
+  pitchSign: 1,
+};
+
 console.log('[headctl]');
 {
   const mk = (yaw, pitch, roll = 0) => ({ roll, pitch, yaw }); // 无 up => 走欧拉回退通道
 
   // —— 严格单步 + 归位门 ——
-  const ctl = createHeadController({ alpha: 1 }); // alpha=1 关闭平滑便于断言
+  const ctl = createHeadController(TUNE); // alpha=1 关闭平滑便于断言
   ctl.calibrate(mk(100, 0));
 
   let r = ctl.update(mk(100, 0), 0);
@@ -253,7 +264,7 @@ console.log('[headctl]');
   check('re-entry steps again', r.dir === 'left' && r.step);
 
   // —— 连走模式(显式开启 repeatMs)——
-  const ctlRep = createHeadController({ alpha: 1, repeatMs: 520 });
+  const ctlRep = createHeadController(Object.assign({}, TUNE, { repeatMs: 520 }));
   ctlRep.calibrate(mk(100, 0));
   r = ctlRep.update(mk(120, 0), 100);
   check('repeat mode: entry step', r.step);
@@ -263,7 +274,7 @@ console.log('[headctl]');
   check('repeat mode: fires after interval', r.step && r.dir === 'left');
 
   // —— 欧拉回退:roll 通道(样本无 up 向量,基线约 90°)——
-  const ctlR = createHeadController({ alpha: 1 });
+  const ctlR = createHeadController(TUNE);
   ctlR.calibrate(mk(0, 0, 90));
   r = ctlR.update(mk(0, 0, 104), 0); // Δroll=+14 => up
   check('fallback roll drives up', r.dir === 'up' && r.step, 'dPitch=' + r.dPitch);
@@ -273,23 +284,23 @@ console.log('[headctl]');
   check('fallback roll drives down', r.dir === 'down' && r.step);
 
   // —— 欧拉回退:双通道取幅度大的 ——
-  const ctlD = createHeadController({ alpha: 1 });
+  const ctlD = createHeadController(TUNE);
   ctlD.calibrate(mk(0, 0, 0));
   r = ctlD.update(mk(0, 13, 5), 0);
   check('fallback pitch dominates', r.dir === 'up' && r.step);
-  const ctlD2 = createHeadController({ alpha: 1 });
+  const ctlD2 = createHeadController(TUNE);
   ctlD2.calibrate(mk(0, 0, 0));
   r = ctlD2.update(mk(0, 3, -20), 0);
   check('fallback roll dominates', r.dir === 'down' && r.step);
 
   // —— 主导轴:左右 vs 垂直,取归一化比例大的 ——
-  const ctl2 = createHeadController({ alpha: 1 });
+  const ctl2 = createHeadController(TUNE);
   ctl2.calibrate(mk(0, 0));
   r = ctl2.update(mk(30, 13), 0); // yaw 30/15=2.0 vs 垂直 13/12≈1.08 => left
   check('dominant axis wins', r.dir === 'left' && r.step);
 
   // —— yaw 环绕 ——
-  const ctl3 = createHeadController({ alpha: 1 });
+  const ctl3 = createHeadController(TUNE);
   ctl3.calibrate(mk(179, 0));
   r = ctl3.update(mk(-175, 0), 0);
   check('yaw wrap small delta', r.dir === null, 'dYaw=' + r.dYaw);
@@ -297,7 +308,7 @@ console.log('[headctl]');
   check('yaw wrap crosses 180', r.dir === 'left' && r.step, 'dYaw=' + r.dYaw);
 
   // —— 符号翻转 ——
-  const ctl4 = createHeadController({ alpha: 1, yawSign: -1, pitchSign: -1 });
+  const ctl4 = createHeadController(Object.assign({}, TUNE, { yawSign: -1, pitchSign: -1 }));
   ctl4.calibrate(mk(0, 0));
   r = ctl4.update(mk(20, 0), 0);
   check('yawSign flip', r.dir === 'right' && r.step);
@@ -305,13 +316,13 @@ console.log('[headctl]');
   r = ctl4.update(mk(0, 20), 100);
   check('pitchSign flip', r.dir === 'down' && r.step);
 
-  const ctlRS = createHeadController({ alpha: 1, pitchSign: -1 });
+  const ctlRS = createHeadController(Object.assign({}, TUNE, { pitchSign: -1 }));
   ctlRS.calibrate(mk(0, 0, 90));
   r = ctlRS.update(mk(0, 0, 104), 0); // +14 * -1 => down
   check('pitchSign applies to roll channel', r.dir === 'down' && r.step);
 
   // —— 未校准时首帧自动校准 ——
-  const ctl5 = createHeadController({ alpha: 1 });
+  const ctl5 = createHeadController(TUNE);
   r = ctl5.update(mk(55, 5), 0);
   check('auto calibrate first frame', ctl5.isCalibrated() && r.dir === null);
   r = ctl5.update(mk(75, 5), 100);
@@ -342,7 +353,7 @@ console.log('[gravity]');
   const pose0 = quatToPose(q0);
   check('worn pose up = device y', Math.abs(pose0.up.y - 1) < 1e-9, JSON.stringify(pose0.up));
 
-  const g = createHeadController({ alpha: 1 });
+  const g = createHeadController(TUNE);
   g.calibrate(pose0);
 
   // 纯左右转头(绕世界竖直轴 30°):垂直信号必须为 0,水平触发
@@ -370,7 +381,7 @@ console.log('[gravity]');
   check('ear tilt gives no vertical', Math.abs(r.dPitch) < 1e-6, 'dPitch=' + r.dPitch);
 
   // 设备平放(up ≈ 设备 z):俯仰轴退化,自动回退欧拉通道
-  const flat = createHeadController({ alpha: 1 });
+  const flat = createHeadController(TUNE);
   flat.calibrate(quatToPose([0, 0, 0, 1]));
   r = flat.update({ yaw: 0, pitch: 14, roll: 0, up: { x: 0, y: 0, z: 1 } }, 0);
   check('flat pose falls back to euler', r.dir === 'up' && r.step, 'dPitch=' + r.dPitch);
