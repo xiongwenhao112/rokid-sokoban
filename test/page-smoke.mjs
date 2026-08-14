@@ -189,19 +189,11 @@ page.onKeyUp(e);
 check('ready reset clears stored sign', !(SIGN_KEY in __store) && e.prevented);
 check('reset hint shown', page.data.introHint.indexOf('已重置方向校准') === 0);
 
-// ---- 顶部回正引导横幅状态机 ----
-page.showGuide('need', '请向右回正', 'right');
-check(
-  'guide banner shows with direction',
-  page.data.guideShow === true &&
-    page.data.guideDone === false &&
-    page.data.guideText === '请向右回正' &&
-    page.data.guideTri === 'right'
-);
-page.showGuide('need', '请低头回正', 'down');
-check('guide text updates live', page.data.guideText === '请低头回正' && page.data.guideTri === 'down');
-page.showGuide('done', '已回正', '');
-check('guide done state', page.data.guideShow === true && page.data.guideDone === true);
+// ---- 中央提示横幅状态机 ----
+page.showGuide('need', '校准中 2', '');
+check('guide banner shows', page.data.guideShow === true && page.data.guideDone === false && page.data.guideText === '校准中 2');
+page.showGuide('done', '自动校准', '');
+check('guide done state', page.data.guideShow === true && page.data.guideDone === true && page.data.guideText === '自动校准');
 await sleep(1000);
 check('guide auto hides after done', page.data.guideShow === false && page.data.guideText === '');
 

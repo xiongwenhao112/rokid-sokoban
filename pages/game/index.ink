@@ -59,13 +59,6 @@ const DIR_LABEL = {
   right: 'RIGHT',
 };
 
-// 头偏向 offAxis -> 回正引导文案与指示方向(提示朝反方向收回)
-const RECENTER_HINT = {
-  left: { text: '请向右回正', tri: 'right' },
-  right: { text: '请向左回正', tri: 'left' },
-  up: { text: '请低头回正', tri: 'down' },
-  down: { text: '请抬头回正', tri: 'up' },
-};
 
 function pad3(value) {
   const n = Math.max(0, Math.floor(value));
@@ -286,18 +279,9 @@ export default {
       this.stepDir(r.dir);
     }
 
-    // 顶部回正引导:状态变化立即反馈,不节流
+    // 自动校准触发时在屏幕中央短暂提示;回正过程静默,不再显示引导文字
     if (r.event === 'rescued') {
-      this.showGuide('done', '已自动校准', '');
-    } else if (r.event === 'recentered') {
-      this.showGuide('done', '已回正', '');
-    } else if (!r.armed) {
-      if (r.offAxis) {
-        const hint = RECENTER_HINT[r.offAxis];
-        this.showGuide('need', hint.text, hint.tri);
-      } else if (r.settling) {
-        this.showGuide('need', '回正中', '');
-      }
+      this.showGuide('done', '自动校准', '');
     }
 
     if (now - this.lastHudAt >= HUD_MS) {
@@ -347,9 +331,9 @@ export default {
     this.calibRemaining = seconds;
     this.calibInBanner = fromPlay;
     if (fromPlay) {
-      // 游戏中重新校准:不弹面板打断画面,用顶部横幅倒计时
+      // 游戏中重新校准:不弹面板打断画面,屏幕中央显示倒计时
       this.setData({ phase: 'calib', headDir: '' });
-      this.showGuide('need', '校准中 ' + seconds + ' · 请目视前方', '');
+      this.showGuide('need', '校准中 ' + seconds, '');
     } else {
       // 开始流程:在玩法介绍面板内原地倒计时
       this.setData({
@@ -364,7 +348,7 @@ export default {
       this.calibRemaining -= 1;
       if (this.calibRemaining >= 1) {
         if (this.calibInBanner) {
-          this.showGuide('need', '校准中 ' + this.calibRemaining + ' · 请目视前方', '');
+          this.showGuide('need', '校准中 ' + this.calibRemaining, '');
         } else {
           this.setData({ introAction: '校准中 ' + this.calibRemaining + ' · 请目视前方,保持不动' });
         }
@@ -812,13 +796,6 @@ export default {
 
     <view class="guide-wrap">
       <view class="guide-banner {{ guideShow ? 'guide-on' : '' }} {{ guideDone ? 'guide-banner-done' : '' }}">
-        <view class="guide-dir">
-          <view class="gd-core"></view>
-          <view class="gd-tick gd-left {{ guideTri === 'left' ? 'gd-lit' : '' }}"></view>
-          <view class="gd-tick gd-right {{ guideTri === 'right' ? 'gd-lit' : '' }}"></view>
-          <view class="gd-tick gd-up {{ guideTri === 'up' ? 'gd-lit' : '' }}"></view>
-          <view class="gd-tick gd-down {{ guideTri === 'down' ? 'gd-lit' : '' }}"></view>
-        </view>
         <text class="guide-text">{{ guideText }}</text>
       </view>
     </view>
@@ -828,7 +805,7 @@ export default {
         <text class="panel-kicker">HEAD-CONTROLLED SOKOBAN</text>
         <text class="panel-title">推箱子</text>
         <text class="panel-line" ink:if="{{ mode === 'head' }}">转头 / 抬头低头 = 上下左右移动推箱</text>
-        <text class="panel-line" ink:if="{{ mode === 'head' }}">走一步后回正再走,顶部有实时引导</text>
+        <text class="panel-line" ink:if="{{ mode === 'head' }}">走一步后回正再走;不回正约 1.5 秒自动校准</text>
         <text class="panel-line" ink:if="{{ mode === 'head' }}">单击 重新校准 · 前滑 撤销 · 后滑 重开</text>
         <text class="panel-line" ink:if="{{ mode === 'keys' }}">前滑 前进 · 后滑 转向 · 单击 撤销</text>
         <view class="panel-divider"></view>
@@ -1141,14 +1118,16 @@ export default {
   height: 18px;
 }
 
-/* 顶部回正引导横幅 */
+/* 屏幕中央提示横幅(自动校准 / 手动校准倒计时) */
 .guide-wrap {
   position: absolute;
   left: 0;
-  top: 38px;
+  top: 0;
   width: 480px;
+  height: 352px;
   display: flex;
   justify-content: center;
+  align-items: center;
 }
 
 .guide-banner {
@@ -1175,59 +1154,9 @@ export default {
 
 .guide-text {
   font-family: sans-serif;
-  font-size: 14px;
+  font-size: 15px;
   font-weight: 500;
   color: var(--g100);
-}
-
-/* 迷你方向指示:亮点位于应回正的方向 */
-.guide-dir {
-  position: relative;
-  width: 16px;
-  height: 16px;
-  border: 1px solid var(--g48);
-  border-radius: 4px;
-}
-
-.gd-core {
-  position: absolute;
-  left: 7px;
-  top: 7px;
-  width: 2px;
-  height: 2px;
-  background-color: var(--g48);
-}
-
-.gd-tick {
-  position: absolute;
-  width: 4px;
-  height: 4px;
-  border-radius: 2px;
-  background-color: var(--g24);
-}
-
-.gd-lit {
-  background-color: var(--g100);
-}
-
-.gd-right {
-  left: 10px;
-  top: 6px;
-}
-
-.gd-left {
-  left: 2px;
-  top: 6px;
-}
-
-.gd-up {
-  left: 6px;
-  top: 2px;
-}
-
-.gd-down {
-  left: 6px;
-  top: 10px;
 }
 
 .deadlock-chip {
