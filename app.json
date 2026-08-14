@@ -1,0 +1,8 @@
+{
+  "pages": [
+    "pages/game/index"
+  ],
+  "window": {
+    "navigationBarTitleText": "推箱子"
+  }
+}

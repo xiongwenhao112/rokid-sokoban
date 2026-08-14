@@ -1,0 +1,945 @@
+<script type="application/json" def>
+{
+  "navigationBarTitleText": "推箱子",
+  "description": "头控推箱子游戏页面:校准正视方向后,通过左右转头和抬头低头控制小人上下左右移动推箱子,把所有箱子推到目标点过关。共 5 关,支持镜腿单击重新校准、滑动撤销与重开;传感器不可用时自动切换为按键模式。",
+  "schema": {
+    "data": {
+      "type": "object",
+      "properties": {
+        "level": {
+          "type": "number",
+          "minimum": 1,
+          "maximum": 5,
+          "description": "起始关卡序号,1 到 5,默认从第 1 关开始"
+        }
+      }
+    }
+  }
+}
+</script>
+
+<script setup>
+import {
+  LEVELS,
+  parseLevel,
+  tryMove,
+  snapshot,
+  restore,
+  isTarget,
+  isCornerDeadlock,
+  hasDeadlockedBox,
+} from '../../lib/sokoban.js';
+import {
+  quatToEulerDeg,
+  createHeadController,
+  DIR_DELTA,
+} from '../../lib/headctl.js';
+
+const BOARD_MAX_W = 428;
+const BOARD_MAX_H = 252;
+const MAX_CELL = 34;
+const SENSOR_HZ = 60;
+const HUD_MS = 150;
+const UNDO_LIMIT = 200;
+const KEY_ORDER = ['up', 'right', 'down', 'left'];
+
+const DIR_LABEL = {
+  up: 'UP',
+  down: 'DOWN',
+  left: 'LEFT',
+  right: 'RIGHT',
+};
+
+function pad3(value) {
+  const n = Math.max(0, Math.floor(value));
+  if (n >= 100) {
+    return String(n);
+  }
+  if (n >= 10) {
+    return '0' + n;
+  }
+  return '00' + n;
+}
+
+function formatDelta(value) {
+  const v = Math.round(value);
+  const sign = v < 0 ? '-' : '+';
+  const abs = Math.min(99, Math.abs(v));
+  return sign + (abs < 10 ? '0' + abs : String(abs));
+}
+
+export default {
+  data: {
+    phase: 'boot',          // boot | ready | play | win | clear
+    mode: 'head',           // head | keys
+    levelIndex: 0,
+    levelName: '',
+    levelNo: '01',
+    levelTotal: '05',
+    movesText: '000',
+    pushesText: '000',
+    statusText: '',
+    deadlock: false,
+    boardW: 0,
+    boardH: 0,
+    cell: 32,
+    wallCells: [],
+    targetCells: [],
+    boxViews: [],
+    playerView: { tx: 0, ty: 0 },
+    facing: 'up',
+    headDir: '',
+    headYawText: '+00',
+    headPitchText: '+00',
+    winMoves: '000',
+    winPushes: '000',
+  },
+
+  onLoad(query) {
+    this.game = null;
+    this.undoStack = [];
+    this.sensor = null;
+    this.lastEuler = null;
+    this.lastHudAt = 0;
+    this.winTimer = null;
+    this.headCtl = createHeadController();
+
+    let startLevel = 0;
+    if (query && query.level) {
+      const n = Math.floor(Number(query.level));
+      if (Number.isFinite(n) && n >= 1 && n <= LEVELS.length) {
+        startLevel = n - 1;
+      }
+    }
+
+    const sensorReady = this.setupSensor();
+    this.loadLevel(startLevel);
+    this.setData({
+      phase: 'ready',
+      mode: sensorReady ? 'head' : 'keys',
+      statusText: sensorReady
+        ? '保持正视前方,单击镜腿开始并校准'
+        : '未检测到姿态传感器,已切换按键模式,单击开始',
+    });
+  },
+
+  onShow() {
+    if (this.sensor && this.data.mode === 'head') {
+      try {
+        this.sensor.start();
+      } catch (_error) {}
+    }
+  },
+
+  onHide() {
+    this.stopSensor();
+  },
+
+  onUnload() {
+    if (this.winTimer) {
+      clearTimeout(this.winTimer);
+      this.winTimer = null;
+    }
+    this.disposeSensor();
+  },
+
+  // ---------- 传感器与头控 ----------
+
+  setupSensor() {
+    if (typeof AbsoluteOrientationSensor === 'undefined') {
+      return false;
+    }
+    try {
+      const sensor = new AbsoluteOrientationSensor({ frequency: SENSOR_HZ });
+      sensor.addEventListener('reading', () => {
+        this.onSensorReading();
+      });
+      sensor.addEventListener('error', () => {
+        this.stopSensor();
+        this.sensor = null;
+        this.setData({
+          mode: 'keys',
+          statusText: '姿态传感器出错,已切换按键模式',
+        });
+      });
+      sensor.start();
+      this.sensor = sensor;
+      return true;
+    } catch (_error) {
+      this.sensor = null;
+      return false;
+    }
+  },
+
+  stopSensor() {
+    if (!this.sensor) {
+      return;
+    }
+    try {
+      this.sensor.stop();
+    } catch (_error) {}
+  },
+
+  disposeSensor() {
+    this.stopSensor();
+    this.sensor = null;
+  },
+
+  onSensorReading() {
+    const sensor = this.sensor;
+    if (!sensor || !sensor.quaternion) {
+      return;
+    }
+    const euler = quatToEulerDeg(Array.from(sensor.quaternion));
+    if (!euler) {
+      return;
+    }
+    this.lastEuler = euler;
+
+    if (this.data.phase !== 'play' || this.data.mode !== 'head') {
+      return;
+    }
+
+    const now = Date.now();
+    const r = this.headCtl.update(euler, now);
+    if (r.step && r.dir) {
+      this.stepDir(r.dir);
+    }
+
+    if (now - this.lastHudAt >= HUD_MS) {
+      this.lastHudAt = now;
+      this.setData({
+        headDir: r.dir ? DIR_LABEL[r.dir] : '',
+        headYawText: formatDelta(r.dYaw),
+        headPitchText: formatDelta(r.dPitch),
+      });
+    }
+  },
+
+  recenter() {
+    if (this.lastEuler) {
+      this.headCtl.calibrate(this.lastEuler);
+      this.setData({ statusText: '已重新校准正视方向' });
+    } else {
+      this.headCtl.reset();
+      this.setData({ statusText: '等待姿态数据,稍后自动校准' });
+    }
+  },
+
+  // ---------- 关卡与渲染 ----------
+
+  loadLevel(index) {
+    const level = LEVELS[index];
+    const game = parseLevel(level.rows);
+    this.game = game;
+    this.undoStack = [];
+
+    const cell = Math.min(
+      MAX_CELL,
+      Math.floor(BOARD_MAX_W / game.width),
+      Math.floor(BOARD_MAX_H / game.height)
+    );
+
+    const wallCells = [];
+    const targetCells = [];
+    for (let y = 0; y < game.height; y += 1) {
+      for (let x = 0; x < game.width; x += 1) {
+        const k = x + ',' + y;
+        if (game.walls.has(k)) {
+          wallCells.push({ k, tx: x * cell, ty: y * cell });
+        } else if (game.targets.has(k)) {
+          targetCells.push({ k, tx: x * cell, ty: y * cell });
+        }
+      }
+    }
+
+    this.setData({
+      levelIndex: index,
+      levelName: level.name,
+      levelNo: pad3(index + 1).slice(1),
+      levelTotal: pad3(LEVELS.length).slice(1),
+      movesText: '000',
+      pushesText: '000',
+      deadlock: false,
+      boardW: game.width * cell,
+      boardH: game.height * cell,
+      cell,
+      wallCells,
+      targetCells,
+      boxViews: this.buildBoxViews(cell),
+      playerView: this.buildPlayerView(cell),
+      facing: 'up',
+      headDir: '',
+    });
+  },
+
+  buildBoxViews(cell) {
+    const game = this.game;
+    return game.boxes.map((b) => ({
+      id: b.id,
+      tx: b.x * cell,
+      ty: b.y * cell,
+      onTarget: isTarget(game, b.x, b.y),
+      dead: isCornerDeadlock(game, b.x, b.y),
+    }));
+  },
+
+  buildPlayerView(cell) {
+    const game = this.game;
+    return {
+      tx: game.player.x * cell,
+      ty: game.player.y * cell,
+    };
+  },
+
+  refreshPieces(extra) {
+    const cell = this.data.cell;
+    const game = this.game;
+    this.setData(
+      Object.assign(
+        {
+          boxViews: this.buildBoxViews(cell),
+          playerView: this.buildPlayerView(cell),
+          movesText: pad3(game.moves),
+          pushesText: pad3(game.pushes),
+          deadlock: hasDeadlockedBox(game),
+        },
+        extra || {}
+      )
+    );
+  },
+
+  // ---------- 游戏动作 ----------
+
+  startGame() {
+    if (this.data.mode === 'head') {
+      this.recenter();
+    }
+    this.setData({
+      phase: 'play',
+      statusText:
+        this.data.mode === 'head'
+          ? '转头/抬头低头移动 · 单击重新校准 · 前滑撤销 · 后滑重开'
+          : '按键模式:前滑前进 · 后滑转向 · 单击撤销',
+    });
+  },
+
+  stepDir(dir) {
+    const delta = DIR_DELTA[dir];
+    if (!delta || !this.game || this.data.phase !== 'play') {
+      return;
+    }
+
+    const snap = snapshot(this.game);
+    const r = tryMove(this.game, delta.dx, delta.dy);
+
+    if (!r.moved) {
+      this.setData({ facing: dir, statusText: 'BLOCKED' });
+      return;
+    }
+
+    this.undoStack.push(snap);
+    if (this.undoStack.length > UNDO_LIMIT) {
+      this.undoStack.shift();
+    }
+
+    let statusText = '';
+    if (r.win) {
+      statusText = 'CLEAR';
+    } else if (r.deadlock) {
+      statusText = 'DEADLOCK · 箱子进死角,请撤销';
+    }
+    this.refreshPieces({ facing: dir, statusText });
+
+    if (r.win) {
+      if (this.winTimer) {
+        clearTimeout(this.winTimer);
+      }
+      this.winTimer = setTimeout(() => {
+        this.winTimer = null;
+        this.handleWin();
+      }, 260);
+    }
+  },
+
+  handleWin() {
+    const game = this.game;
+    const isLast = this.data.levelIndex + 1 >= LEVELS.length;
+    this.setData({
+      phase: isLast ? 'clear' : 'win',
+      winMoves: pad3(game.moves),
+      winPushes: pad3(game.pushes),
+      statusText: '',
+    });
+  },
+
+  undoMove() {
+    if (!this.undoStack.length) {
+      this.setData({ statusText: '没有可撤销的步骤' });
+      return;
+    }
+    restore(this.game, this.undoStack.pop());
+    this.refreshPieces({ statusText: '已撤销一步' });
+  },
+
+  restartLevel() {
+    this.loadLevel(this.data.levelIndex);
+    this.setData({
+      phase: 'play',
+      statusText: '本关已重开',
+    });
+  },
+
+  nextLevel() {
+    const next = this.data.levelIndex + 1;
+    if (next >= LEVELS.length) {
+      this.loadLevel(0);
+    } else {
+      this.loadLevel(next);
+    }
+    this.startGame();
+  },
+
+  rotateFacing(clockwise) {
+    const i = KEY_ORDER.indexOf(this.data.facing);
+    const n = (i + (clockwise ? 1 : KEY_ORDER.length - 1)) % KEY_ORDER.length;
+    this.setData({
+      facing: KEY_ORDER[n],
+      statusText: '朝向 ' + DIR_LABEL[KEY_ORDER[n]] + ' · 前滑前进',
+    });
+  },
+
+  // ---------- 按键 ----------
+
+  onKeyUp(event) {
+    const phase = this.data.phase;
+    const mode = this.data.mode;
+    const code = event.code;
+
+    if (phase === 'ready') {
+      if (code === 'Enter') {
+        event.preventDefault();
+        this.startGame();
+      }
+      return;
+    }
+
+    if (phase === 'win') {
+      if (code === 'Enter') {
+        event.preventDefault();
+        this.nextLevel();
+      }
+      return;
+    }
+
+    if (phase === 'clear') {
+      if (code === 'Enter') {
+        event.preventDefault();
+        this.nextLevel();
+      }
+      return;
+    }
+
+    if (phase !== 'play') {
+      return;
+    }
+
+    if (mode === 'head') {
+      if (code === 'Enter') {
+        event.preventDefault();
+        this.recenter();
+      } else if (code === 'ArrowUp') {
+        event.preventDefault();
+        this.undoMove();
+      } else if (code === 'ArrowDown') {
+        event.preventDefault();
+        this.restartLevel();
+      }
+      return;
+    }
+
+    // 按键模式(无传感器时的调试/兜底操作)
+    if (code === 'ArrowUp') {
+      event.preventDefault();
+      this.stepDir(this.data.facing);
+    } else if (code === 'ArrowDown') {
+      event.preventDefault();
+      this.rotateFacing(true);
+    } else if (code === 'Enter') {
+      event.preventDefault();
+      this.undoMove();
+    }
+  },
+};
+</script>
+
+<page>
+  <view class="stage">
+    <view class="hud">
+      <view class="hud-left">
+        <text class="hud-title">SOKOBAN</text>
+        <text class="hud-level">{{ levelNo }}/{{ levelTotal }} {{ levelName }}</text>
+      </view>
+      <view class="hud-right">
+        <text class="hud-metric">MOV {{ movesText }}</text>
+        <text class="hud-metric">PSH {{ pushesText }}</text>
+        <view class="mode-chip">
+          <text class="mode-chip-text">{{ mode === 'head' ? 'HEAD' : 'KEYS' }}</text>
+        </view>
+        <view class="head-meter" ink:if="{{ mode === 'head' }}">
+          <view class="meter-tick meter-up {{ headDir === 'UP' ? 'meter-on' : '' }}"></view>
+          <view class="meter-tick meter-down {{ headDir === 'DOWN' ? 'meter-on' : '' }}"></view>
+          <view class="meter-tick meter-left {{ headDir === 'LEFT' ? 'meter-on' : '' }}"></view>
+          <view class="meter-tick meter-right {{ headDir === 'RIGHT' ? 'meter-on' : '' }}"></view>
+          <view class="meter-core"></view>
+        </view>
+        <text class="hud-delta" ink:if="{{ mode === 'head' }}">Y{{ headYawText }} P{{ headPitchText }}</text>
+      </view>
+    </view>
+
+    <view class="board-zone">
+      <view class="board" style="width: {{ boardW }}px; height: {{ boardH }}px;">
+        <view
+          class="cell-wall"
+          ink:for="{{ wallCells }}"
+          ink:key="k"
+          style="width: {{ cell }}px; height: {{ cell }}px; transform: translate({{ item.tx }}px, {{ item.ty }}px);"
+        ></view>
+
+        <view
+          class="cell-target"
+          ink:for="{{ targetCells }}"
+          ink:key="k"
+          style="width: {{ cell }}px; height: {{ cell }}px; transform: translate({{ item.tx }}px, {{ item.ty }}px);"
+        >
+          <view class="target-mark"></view>
+        </view>
+
+        <view
+          class="piece box"
+          ink:for="{{ boxViews }}"
+          ink:key="id"
+          style="width: {{ cell }}px; height: {{ cell }}px; transform: translate({{ item.tx }}px, {{ item.ty }}px);"
+        >
+          <view class="box-body {{ item.onTarget ? 'box-body-on' : '' }} {{ item.dead ? 'box-body-dead' : '' }}">
+            <view class="box-mark" ink:if="{{ item.onTarget }}"></view>
+          </view>
+        </view>
+
+        <view
+          class="piece player"
+          style="width: {{ cell }}px; height: {{ cell }}px; transform: translate({{ playerView.tx }}px, {{ playerView.ty }}px);"
+        >
+          <view class="player-ring">
+            <view class="player-tick tick-{{ facing }}"></view>
+          </view>
+        </view>
+      </view>
+    </view>
+
+    <view class="status-row">
+      <view class="deadlock-chip" ink:if="{{ deadlock }}">
+        <text class="deadlock-text">DEADLOCK</text>
+      </view>
+      <text class="status-text">{{ statusText }}</text>
+    </view>
+
+    <view class="overlay" ink:if="{{ phase === 'ready' }}">
+      <view class="panel">
+        <text class="panel-kicker">HEAD-CONTROLLED SOKOBAN</text>
+        <text class="panel-title">推箱子</text>
+        <text class="panel-line" ink:if="{{ mode === 'head' }}">左右转头 移动左右 · 抬头低头 移动上下</text>
+        <text class="panel-line" ink:if="{{ mode === 'head' }}">单击镜腿 重新校准 · 前滑撤销 · 后滑重开</text>
+        <text class="panel-line" ink:if="{{ mode === 'keys' }}">按键模式 · 前滑前进 · 后滑转向 · 单击撤销</text>
+        <view class="panel-divider"></view>
+        <text class="panel-action">{{ statusText }}</text>
+      </view>
+    </view>
+
+    <view class="overlay" ink:if="{{ phase === 'win' }}">
+      <view class="panel">
+        <text class="panel-kicker">LEVEL {{ levelNo }} DONE</text>
+        <text class="panel-title">过关</text>
+        <text class="panel-line">MOVES {{ winMoves }} · PUSHES {{ winPushes }}</text>
+        <view class="panel-divider"></view>
+        <text class="panel-action">单击进入下一关</text>
+      </view>
+    </view>
+
+    <view class="overlay" ink:if="{{ phase === 'clear' }}">
+      <view class="panel">
+        <text class="panel-kicker">ALL {{ levelTotal }} LEVELS DONE</text>
+        <text class="panel-title">全部通关</text>
+        <text class="panel-line">MOVES {{ winMoves }} · PUSHES {{ winPushes }}</text>
+        <view class="panel-divider"></view>
+        <text class="panel-action">单击从第一关重新开始</text>
+      </view>
+    </view>
+  </view>
+</page>
+
+<style>
+.stage {
+  /* 单绿亮度阶梯,取值遵循 design-system-green 规范 */
+  --g100: #40ff5e;
+  --g72: rgba(64, 255, 94, 0.72);
+  --g48: rgba(64, 255, 94, 0.48);
+  --g24: rgba(64, 255, 94, 0.24);
+  --g12: rgba(64, 255, 94, 0.12);
+  --g06: rgba(64, 255, 94, 0.06);
+
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  width: 480px;
+  height: 352px;
+  padding: 10px 16px;
+  box-sizing: border-box;
+  background-color: #000000;
+}
+
+/* ---------- HUD ---------- */
+
+.hud {
+  display: flex;
+  flex-direction: row;
+  justify-content: space-between;
+  align-items: center;
+  height: 26px;
+}
+
+.hud-left {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+}
+
+.hud-title {
+  font-family: sans-serif;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--g72);
+}
+
+.hud-level {
+  font-family: monospace;
+  font-size: 11px;
+  color: var(--g48);
+}
+
+.hud-right {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+}
+
+.hud-metric {
+  font-family: monospace;
+  font-size: 11px;
+  color: var(--g48);
+}
+
+.mode-chip {
+  display: flex;
+  align-items: center;
+  padding: 1px 6px;
+  border: 1px solid var(--g24);
+  border-radius: 4px;
+}
+
+.mode-chip-text {
+  font-family: sans-serif;
+  font-size: 10px;
+  font-weight: 500;
+  color: var(--g48);
+}
+
+.head-meter {
+  position: relative;
+  width: 22px;
+  height: 22px;
+  border: 1px solid var(--g24);
+  border-radius: 4px;
+}
+
+.meter-core {
+  position: absolute;
+  left: 9px;
+  top: 9px;
+  width: 2px;
+  height: 2px;
+  background-color: var(--g48);
+}
+
+.meter-tick {
+  position: absolute;
+  background-color: var(--g24);
+}
+
+.meter-up {
+  left: 9px;
+  top: 2px;
+  width: 2px;
+  height: 5px;
+}
+
+.meter-down {
+  left: 9px;
+  top: 13px;
+  width: 2px;
+  height: 5px;
+}
+
+.meter-left {
+  left: 2px;
+  top: 9px;
+  width: 5px;
+  height: 2px;
+}
+
+.meter-right {
+  left: 13px;
+  top: 9px;
+  width: 5px;
+  height: 2px;
+}
+
+.meter-on {
+  background-color: var(--g100);
+}
+
+.hud-delta {
+  font-family: monospace;
+  font-size: 10px;
+  color: var(--g48);
+}
+
+/* ---------- 棋盘 ---------- */
+
+.board-zone {
+  display: flex;
+  flex-grow: 1;
+  justify-content: center;
+  align-items: center;
+}
+
+.board {
+  position: relative;
+  border: 1px solid var(--g24);
+  border-radius: 2px;
+  box-sizing: content-box;
+}
+
+.cell-wall {
+  position: absolute;
+  left: 0;
+  top: 0;
+  border: 1px solid var(--g24);
+  background-color: var(--g06);
+  box-sizing: border-box;
+}
+
+.cell-target {
+  position: absolute;
+  left: 0;
+  top: 0;
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  box-sizing: border-box;
+}
+
+.target-mark {
+  width: 30%;
+  height: 30%;
+  border: 1px solid var(--g48);
+  transform: rotate(45deg);
+}
+
+.piece {
+  position: absolute;
+  left: 0;
+  top: 0;
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  box-sizing: border-box;
+  transition: transform 150ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+/* 箱体:内缩留白 + 1px 72% 边框 + 12% 填充 */
+.box {
+  padding: 4px;
+}
+
+.box-body {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  width: 100%;
+  height: 100%;
+  border: 1px solid var(--g72);
+  border-radius: 4px;
+  background-color: var(--g12);
+  box-sizing: border-box;
+}
+
+.box-body-on {
+  border-color: var(--g100);
+}
+
+.box-body-dead {
+  border-style: dashed;
+  border-color: var(--g48);
+}
+
+.box-mark {
+  width: 26%;
+  height: 26%;
+  background-color: var(--g100);
+  transform: rotate(45deg);
+}
+
+/* 小人:2px 全亮圆环(强焦点),环内亮条指示当前朝向 */
+.player {
+  padding: 4px;
+}
+
+.player-ring {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  border: 2px solid var(--g100);
+  border-radius: 9999px;
+  box-sizing: border-box;
+}
+
+.player-tick {
+  position: absolute;
+  background-color: var(--g100);
+}
+
+.tick-up {
+  left: 44%;
+  top: 8%;
+  width: 12%;
+  height: 16%;
+}
+
+.tick-down {
+  left: 44%;
+  top: 76%;
+  width: 12%;
+  height: 16%;
+}
+
+.tick-left {
+  left: 8%;
+  top: 44%;
+  width: 16%;
+  height: 12%;
+}
+
+.tick-right {
+  left: 76%;
+  top: 44%;
+  width: 16%;
+  height: 12%;
+}
+
+/* ---------- 状态行 ---------- */
+
+.status-row {
+  display: flex;
+  flex-direction: row;
+  justify-content: center;
+  align-items: center;
+  gap: 8px;
+  height: 18px;
+}
+
+.deadlock-chip {
+  display: flex;
+  align-items: center;
+  padding: 0 6px;
+  border: 1px dashed var(--g72);
+  border-radius: 4px;
+  height: 15px;
+}
+
+.deadlock-text {
+  font-family: sans-serif;
+  font-size: 10px;
+  font-weight: 500;
+  color: var(--g72);
+}
+
+.status-text {
+  font-family: sans-serif;
+  font-size: 10px;
+  color: var(--g48);
+  text-align: center;
+}
+
+/* ---------- 覆盖层 ---------- */
+
+.overlay {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 480px;
+  height: 352px;
+  display: flex;
+  justify-content: center;
+  align-items: center;
+}
+
+.panel {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  min-width: 280px;
+  padding: 16px 24px;
+  background-color: rgba(0, 0, 0, 0.92);
+  border: 1px solid var(--g72);
+  border-radius: 6px;
+}
+
+.panel-kicker {
+  font-family: sans-serif;
+  font-size: 10px;
+  font-weight: 500;
+  color: var(--g48);
+}
+
+.panel-title {
+  font-family: sans-serif;
+  font-size: 22px;
+  font-weight: 500;
+  color: var(--g100);
+}
+
+.panel-line {
+  font-family: sans-serif;
+  font-size: 12px;
+  line-height: 17px;
+  color: var(--g72);
+  text-align: center;
+}
+
+.panel-divider {
+  width: 100%;
+  height: 1px;
+  background-color: var(--g24);
+}
+
+.panel-action {
+  font-family: sans-serif;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--g100);
+}
+</style>
