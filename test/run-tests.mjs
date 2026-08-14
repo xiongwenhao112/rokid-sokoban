@@ -221,6 +221,7 @@ const TUNE = {
   driftAdaptRate: 0,
   rescueAfterMs: 0,
   stableMotionDeg: 0.25,
+  centerDwellMs: 0,
 };
 
 console.log('[headctl]');
@@ -419,6 +420,25 @@ console.log('[headctl]');
   check('no rescue after holdUntilCenter', r.event === null && !r.armed);
   r = ctlRes3.update(mk(2, 0), 9100);
   check('holdUntilCenter still unlocks by recenter', r.event === 'recentered' && r.armed);
+
+  // —— 回正停留:快速回摆"穿过中心冲到对侧"不误触发 ——
+  const ctlDw = createHeadController(Object.assign({}, TUNE, { centerDwellMs: 250 }));
+  ctlDw.calibrate(mk(0, 0));
+  r = ctlDw.update(mk(20, 0), 0); // 向左走一步,锁定
+  check('dwell: step locks', r.step && !r.armed);
+  r = ctlDw.update(mk(2, 0), 100); // 快速回摆穿过中心:开始停留计时,不解锁
+  check('dwell: crossing center not unlocked yet', !r.armed && r.settling && r.event === null);
+  r = ctlDw.update(mk(-20, 0), 150); // 冲过头到对侧触发区:仍锁定,不走反向
+  check('dwell: overshoot fires nothing', !r.step && !r.armed && r.event === null);
+  check('dwell: overshoot shows offAxis', r.offAxis === 'right');
+  r = ctlDw.update(mk(-2, 0), 300); // 收回中心,重新计时
+  check('dwell: settle restarts timer', r.settling && !r.armed);
+  r = ctlDw.update(mk(-2, 0), 400); // 停留 100ms,未满
+  check('dwell: not enough dwell', !r.armed && r.settling);
+  r = ctlDw.update(mk(-2, 0), 560); // 停留 260ms >= 250 => 解锁
+  check('dwell: sustained center unlocks', r.armed && r.event === 'recentered');
+  r = ctlDw.update(mk(20, 0), 620); // 解锁后正常触发
+  check('dwell: next move fires', r.step && r.dir === 'left');
 }
 
 // ---------- 5. 重力向量法(真实四元数) ----------

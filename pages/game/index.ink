@@ -59,6 +59,14 @@ const DIR_LABEL = {
   right: 'RIGHT',
 };
 
+// 头偏向 offAxis -> 回正引导文案与指示方向(提示朝反方向收回)
+const RECENTER_HINT = {
+  left: { text: '请向右回正', tri: 'right' },
+  right: { text: '请向左回正', tri: 'left' },
+  up: { text: '请低头回正', tri: 'down' },
+  down: { text: '请抬头回正', tri: 'up' },
+};
+
 function pad3(value) {
   const n = Math.max(0, Math.floor(value));
   if (n >= 100) {
@@ -101,7 +109,9 @@ export default {
     headDir: '',
     headYawText: '+00',
     headPitchText: '+00',
-    recenterState: '',      // '' | need(请回正) | done(已回正)
+    guideKind: '',          // '' | need(引导回正) | done(已回正/已自动校准,短暂显示)
+    guideText: '',
+    guideTri: '',           // 回正指示方向:left/right/up/down
     winMoves: '000',
     winPushes: '000',
   },
@@ -117,7 +127,7 @@ export default {
     this.calibSamples = [];
     this.probeTimer = null;
     this.probeHits = 0;
-    this.recenterTimer = null;
+    this.guideTimer = null;
 
     // 读取已学习的上下方向(首次"低头校准"的结果)
     let storedSign = 0;
@@ -174,9 +184,9 @@ export default {
       clearTimeout(this.winTimer);
       this.winTimer = null;
     }
-    if (this.recenterTimer) {
-      clearTimeout(this.recenterTimer);
-      this.recenterTimer = null;
+    if (this.guideTimer) {
+      clearTimeout(this.guideTimer);
+      this.guideTimer = null;
     }
     this.cancelCalibration();
     this.cancelProbe();
@@ -264,14 +274,18 @@ export default {
       this.stepDir(r.dir);
     }
 
-    // 回正引导:状态事件立即反馈,不节流
+    // 顶部回正引导:状态变化立即反馈,不节流
     if (r.event === 'rescued') {
-      this.setRecenterState('done');
-      this.setData({ statusText: '已自动校准' });
+      this.showGuide('done', '已自动校准', '');
     } else if (r.event === 'recentered') {
-      this.setRecenterState('done');
-    } else if (!r.armed && this.data.recenterState !== 'need') {
-      this.setRecenterState('need');
+      this.showGuide('done', '已回正', '');
+    } else if (!r.armed) {
+      if (r.offAxis) {
+        const hint = RECENTER_HINT[r.offAxis];
+        this.showGuide('need', hint.text, hint.tri);
+      } else if (r.settling) {
+        this.showGuide('need', '回正中', '');
+      }
     }
 
     if (now - this.lastHudAt >= HUD_MS) {
@@ -285,20 +299,24 @@ export default {
     }
   },
 
-  // 回正引导状态:need = 请回正;done = 已回正(短暂显示后消失)
-  setRecenterState(state) {
-    if (this.recenterTimer) {
-      clearTimeout(this.recenterTimer);
-      this.recenterTimer = null;
+  // 顶部回正引导:need = 引导回正(常显);done = 完成确认(0.9 秒后消失)
+  showGuide(kind, text, tri) {
+    if (this.guideTimer) {
+      clearTimeout(this.guideTimer);
+      this.guideTimer = null;
     }
-    if (this.data.recenterState !== state) {
-      this.setData({ recenterState: state });
+    if (
+      this.data.guideKind !== kind ||
+      this.data.guideText !== text ||
+      this.data.guideTri !== tri
+    ) {
+      this.setData({ guideKind: kind, guideText: text, guideTri: tri });
     }
-    if (state === 'done') {
-      this.recenterTimer = setTimeout(() => {
-        this.recenterTimer = null;
-        if (this.data.recenterState === 'done') {
-          this.setData({ recenterState: '' });
+    if (kind === 'done') {
+      this.guideTimer = setTimeout(() => {
+        this.guideTimer = null;
+        if (this.data.guideKind === 'done') {
+          this.setData({ guideKind: '', guideText: '', guideTri: '' });
         }
       }, 900);
     }
@@ -400,7 +418,7 @@ export default {
   },
 
   enterPlay(message) {
-    this.setRecenterState('');
+    this.showGuide('', '', '');
     this.setData({
       phase: 'play',
       statusText:
@@ -545,7 +563,7 @@ export default {
   handleWin() {
     const game = this.game;
     const isLast = this.data.levelIndex + 1 >= LEVELS.length;
-    this.setRecenterState('');
+    this.showGuide('', '', '');
     this.setData({
       phase: isLast ? 'clear' : 'win',
       winMoves: pad3(game.moves),
@@ -736,18 +754,20 @@ export default {
     </view>
 
     <view class="status-row">
-      <view
-        class="recenter-chip {{ recenterState === 'done' ? 'recenter-chip-done' : '' }}"
-        ink:if="{{ mode === 'head' && phase === 'play' && recenterState }}"
-      >
-        <text class="recenter-text {{ recenterState === 'done' ? 'recenter-text-done' : '' }}">
-          {{ recenterState === 'done' ? '已回正' : '请回正' }}
-        </text>
-      </view>
       <view class="deadlock-chip" ink:if="{{ deadlock }}">
         <text class="deadlock-text">DEADLOCK</text>
       </view>
       <text class="status-text">{{ statusText }}</text>
+    </view>
+
+    <view class="guide-wrap" ink:if="{{ mode === 'head' && phase === 'play' && guideKind }}">
+      <view class="guide-banner {{ guideKind === 'done' ? 'guide-banner-done' : '' }}">
+        <view class="guide-dir" ink:if="{{ guideTri }}">
+          <view class="gd-core"></view>
+          <view class="gd-tick gd-{{ guideTri }}"></view>
+        </view>
+        <text class="guide-text">{{ guideText }}</text>
+      </view>
     </view>
 
     <view class="overlay" ink:if="{{ phase === 'ready' }}">
@@ -1087,29 +1107,83 @@ export default {
   height: 18px;
 }
 
-.recenter-chip {
+/* 顶部回正引导横幅 */
+.guide-wrap {
+  position: absolute;
+  left: 0;
+  top: 38px;
+  width: 480px;
   display: flex;
-  align-items: center;
-  padding: 0 6px;
-  border: 1px solid var(--g48);
-  border-radius: 4px;
-  height: 15px;
+  justify-content: center;
 }
 
-.recenter-chip-done {
+.guide-banner {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 14px;
+  background-color: rgba(0, 0, 0, 0.88);
+  border: 1px solid var(--g72);
+  border-radius: 4px;
+}
+
+.guide-banner-done {
   border-color: var(--g100);
   background-color: var(--g12);
 }
 
-.recenter-text {
+.guide-text {
   font-family: sans-serif;
-  font-size: 10px;
+  font-size: 13px;
   font-weight: 500;
-  color: var(--g72);
+  color: var(--g100);
 }
 
-.recenter-text-done {
-  color: var(--g100);
+/* 迷你方向指示:亮点位于应回正的方向 */
+.guide-dir {
+  position: relative;
+  width: 16px;
+  height: 16px;
+  border: 1px solid var(--g48);
+  border-radius: 4px;
+}
+
+.gd-core {
+  position: absolute;
+  left: 7px;
+  top: 7px;
+  width: 2px;
+  height: 2px;
+  background-color: var(--g48);
+}
+
+.gd-tick {
+  position: absolute;
+  width: 4px;
+  height: 4px;
+  border-radius: 2px;
+  background-color: var(--g100);
+}
+
+.gd-right {
+  left: 10px;
+  top: 6px;
+}
+
+.gd-left {
+  left: 2px;
+  top: 6px;
+}
+
+.gd-up {
+  left: 6px;
+  top: 2px;
+}
+
+.gd-down {
+  left: 6px;
+  top: 10px;
 }
 
 .deadlock-chip {
