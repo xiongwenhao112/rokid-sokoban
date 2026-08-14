@@ -19,6 +19,7 @@
 </script>
 
 <script setup>
+import wx from 'wx';
 import {
   LEVELS,
   parseLevel,
@@ -45,6 +46,10 @@ const UNDO_LIMIT = 200;
 const CALIB_SECONDS_START = 3;    // 开局校准倒计时(秒)
 const CALIB_SECONDS_RECENTER = 2; // 游戏中重新校准倒计时(秒)
 const CALIB_SAMPLE_MAX = 240;     // 校准期间姿态采样上限
+const SIGN_STORE_KEY = 'sokoban.verticalSign'; // 低头校准结果的本地存储键
+const PROBE_TRIGGER_DEG = 10;     // 低头校准:视为"低头"的偏角
+const PROBE_FRAMES = 3;           // 低头校准:连续满足帧数
+const PROBE_TIMEOUT_MS = 6000;    // 低头校准:超时后用默认方向
 const KEY_ORDER = ['up', 'right', 'down', 'left'];
 
 const DIR_LABEL = {
@@ -109,7 +114,19 @@ export default {
     this.winTimer = null;
     this.calibTimer = null;
     this.calibSamples = [];
-    this.headCtl = createHeadController();
+    this.probeTimer = null;
+    this.probeHits = 0;
+
+    // 读取已学习的上下方向(首次"低头校准"的结果)
+    let storedSign = 0;
+    try {
+      const v = wx.getStorageSync(SIGN_STORE_KEY);
+      if (v === 1 || v === -1) {
+        storedSign = v;
+      }
+    } catch (_error) {}
+    this.storedSign = storedSign;
+    this.headCtl = createHeadController(storedSign ? { pitchSign: storedSign } : undefined);
 
     let startLevel = 0;
     if (query && query.level) {
@@ -140,8 +157,9 @@ export default {
 
   onHide() {
     this.stopSensor();
-    if (this.data.phase === 'calib') {
+    if (this.data.phase === 'calib' || this.data.phase === 'probe') {
       this.cancelCalibration();
+      this.cancelProbe();
       this.setData({
         phase: 'ready',
         statusText: '单击镜腿开始,随后进入校准倒计时',
@@ -155,6 +173,7 @@ export default {
       this.winTimer = null;
     }
     this.cancelCalibration();
+    this.cancelProbe();
     this.disposeSensor();
   },
 
@@ -172,13 +191,14 @@ export default {
       sensor.addEventListener('error', () => {
         this.stopSensor();
         this.sensor = null;
-        const wasCalibrating = this.data.phase === 'calib';
+        const wasBusy = this.data.phase === 'calib' || this.data.phase === 'probe';
         this.cancelCalibration();
+        this.cancelProbe();
         this.setData({
           mode: 'keys',
           statusText: '姿态传感器出错,已切换按键模式',
         });
-        if (wasCalibrating) {
+        if (wasBusy) {
           this.enterPlay('姿态传感器出错,已切换按键模式:前滑前进 · 后滑转向 · 单击撤销');
         }
       });
@@ -220,6 +240,11 @@ export default {
       if (this.calibSamples.length < CALIB_SAMPLE_MAX) {
         this.calibSamples.push(pose);
       }
+      return;
+    }
+
+    if (this.data.phase === 'probe') {
+      this.probeDetect(this.headCtl.verticalRaw(pose));
       return;
     }
 
@@ -280,7 +305,62 @@ export default {
       this.headCtl.reset();
     }
     this.calibSamples = [];
+
+    // 首次使用且未学习过上下方向:进入一次性"低头校准"
+    if (this.data.mode === 'head' && !this.storedSign && baseline) {
+      this.beginProbe();
+      return;
+    }
     this.enterPlay('校准完成 · 转头/抬头低头移动 · 单击重新校准');
+  },
+
+  // ---------- 低头校准(一次性自动确定上下方向) ----------
+
+  beginProbe() {
+    this.cancelProbe();
+    this.probeHits = 0;
+    this.setData({ phase: 'probe', statusText: '' });
+    this.probeTimer = setTimeout(() => {
+      this.probeTimer = null;
+      if (this.data.phase !== 'probe') {
+        return;
+      }
+      this.headCtl.holdUntilCenter();
+      this.enterPlay('未检测到低头,使用默认上下方向;若反了可在开始页后滑重置');
+    }, PROBE_TIMEOUT_MS);
+  },
+
+  cancelProbe() {
+    if (this.probeTimer) {
+      clearTimeout(this.probeTimer);
+      this.probeTimer = null;
+    }
+  },
+
+  // v 为未应用符号的垂直原始偏角;用户此刻在"低头",据此确定方向符号
+  probeDetect(v) {
+    if (this.data.phase !== 'probe') {
+      return;
+    }
+    if (Math.abs(v) >= PROBE_TRIGGER_DEG) {
+      this.probeHits += 1;
+    } else {
+      this.probeHits = 0;
+    }
+    if (this.probeHits < PROBE_FRAMES) {
+      return;
+    }
+
+    // 低头时原始信号为 v,希望映射为 down(负值),故符号取 -sign(v)
+    const sign = v > 0 ? -1 : 1;
+    this.cancelProbe();
+    this.storedSign = sign;
+    try {
+      wx.setStorageSync(SIGN_STORE_KEY, sign);
+    } catch (_error) {}
+    this.headCtl.setPitchSign(sign);
+    this.headCtl.holdUntilCenter();
+    this.enterPlay('方向校准完成 · 回到正视后开始');
   },
 
   enterPlay(message) {
@@ -484,12 +564,20 @@ export default {
       if (code === 'Enter') {
         event.preventDefault();
         this.startGame();
+      } else if (code === 'ArrowDown' && mode === 'head') {
+        // 重置已学习的上下方向,下次开始将重新做低头校准
+        event.preventDefault();
+        try {
+          wx.removeStorageSync(SIGN_STORE_KEY);
+        } catch (_error) {}
+        this.storedSign = 0;
+        this.setData({ statusText: '上下方向已重置,开始后将重新低头校准' });
       }
       return;
     }
 
-    if (phase === 'calib') {
-      // 校准倒计时期间忽略输入,保持头部稳定
+    if (phase === 'calib' || phase === 'probe') {
+      // 校准期间忽略输入,保持动作干净
       if (code === 'Enter') {
         event.preventDefault();
       }
@@ -622,6 +710,7 @@ export default {
         <text class="panel-title">推箱子</text>
         <text class="panel-line" ink:if="{{ mode === 'head' }}">左右转头 移动左右 · 抬头低头 移动上下</text>
         <text class="panel-line" ink:if="{{ mode === 'head' }}">单击镜腿 重新校准 · 前滑撤销 · 后滑重开</text>
+        <text class="panel-line" ink:if="{{ mode === 'head' }}">上下反了?此页后滑可重置方向校准</text>
         <text class="panel-line" ink:if="{{ mode === 'keys' }}">按键模式 · 前滑前进 · 后滑转向 · 单击撤销</text>
         <view class="panel-divider"></view>
         <text class="panel-action">{{ statusText }}</text>
@@ -635,6 +724,16 @@ export default {
         <text class="panel-line">请目视前方,保持头部不动</text>
         <view class="panel-divider"></view>
         <text class="panel-action">校准完成后自动开始</text>
+      </view>
+    </view>
+
+    <view class="overlay" ink:if="{{ phase === 'probe' }}">
+      <view class="panel">
+        <text class="panel-kicker">DIRECTION CHECK</text>
+        <text class="panel-title">低头看向地面</text>
+        <text class="panel-line">首次使用需确认上下方向,只做一次</text>
+        <view class="panel-divider"></view>
+        <text class="panel-action">检测到低头后自动开始</text>
       </view>
     </view>
 

@@ -218,6 +218,7 @@ const TUNE = {
   repeatMs: 0,
   yawSign: 1,
   pitchSign: 1,
+  driftAdaptRate: 0,
 };
 
 console.log('[headctl]');
@@ -327,6 +328,44 @@ console.log('[headctl]');
   check('auto calibrate first frame', ctl5.isCalibrated() && r.dir === null);
   r = ctl5.update(mk(75, 5), 100);
   check('auto calibrated baseline works', r.dir === 'left' && r.step);
+
+  // —— setPitchSign:运行时翻转上下方向(低头校准用) ——
+  const ctlSP = createHeadController(TUNE);
+  ctlSP.calibrate(mk(0, 0));
+  ctlSP.setPitchSign(-1);
+  r = ctlSP.update(mk(0, 14), 0); // +14 * -1 => down
+  check('setPitchSign flips at runtime', r.dir === 'down' && r.step);
+
+  // —— holdUntilCenter:锁定直到归位 ——
+  const ctlH = createHeadController(TUNE);
+  ctlH.calibrate(mk(0, 0));
+  ctlH.holdUntilCenter();
+  r = ctlH.update(mk(20, 0), 0); // 未归位,超阈值也不触发
+  check('holdUntilCenter blocks', !r.step && !r.armed);
+  r = ctlH.update(mk(2, 0), 100); // 归位解锁
+  check('holdUntilCenter releases on center', r.armed && !r.step);
+  r = ctlH.update(mk(20, 0), 200);
+  check('after hold release triggers', r.step && r.dir === 'left');
+
+  // —— 游戏中自动校准(漂移自适应) ——
+  const ctlDr = createHeadController(Object.assign({}, TUNE, { driftAdaptRate: 0.5 }));
+  ctlDr.calibrate(mk(0, 0));
+  for (let i = 0; i < 12; i += 1) {
+    ctlDr.update(mk(6, 0), i * 16); // 中立区内的持续小偏移被缓慢吸收
+  }
+  r = ctlDr.update(mk(6, 0), 300);
+  check('drift adapts baseline in neutral', Math.abs(r.dYaw) < 1.5, 'dYaw=' + r.dYaw);
+  r = ctlDr.update(mk(26, 0), 400); // 吸收后以新基准触发:26-6=20 => left
+  check('adapted baseline still triggers', r.dir === 'left' && r.step);
+
+  const ctlDr2 = createHeadController(Object.assign({}, TUNE, { driftAdaptRate: 0.5 }));
+  ctlDr2.calibrate(mk(0, 0));
+  ctlDr2.update(mk(20, 0), 0); // 触发并锁定
+  for (let i = 1; i < 12; i += 1) {
+    ctlDr2.update(mk(20, 0), i * 16); // 锁定且偏转中:不吸收
+  }
+  r = ctlDr2.update(mk(20, 0), 300);
+  check('no drift adapt while deflected', Math.abs(r.dYaw - 20) < 0.5, 'dYaw=' + r.dYaw);
 }
 
 // ---------- 5. 重力向量法(真实四元数) ----------

@@ -20,6 +20,18 @@ function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
 }
 
+// wx 存根:模拟本地存储,供页面代码使用并供断言检查
+const __store = {};
+globalThis.__wxStub = {
+  getStorageSync: (k) => __store[k],
+  setStorageSync: (k, v) => {
+    __store[k] = v;
+  },
+  removeStorageSync: (k) => {
+    delete __store[k];
+  },
+};
+
 const inkPath = fileURLToPath(new URL('../pages/game/index.ink', import.meta.url));
 const src = readFileSync(inkPath, 'utf8');
 const match = src.match(/<script setup>([\s\S]*?)<\/script>/);
@@ -28,8 +40,11 @@ if (!match) {
   process.exit(1);
 }
 
-// 页面里的相对导入是相对 pages/game/ 的,抽到 test/ 目录后重写为 ../lib/
-const code = match[1].replace(/from '\.\.\/\.\.\/lib\//g, "from '../lib/");
+// 页面里的相对导入是相对 pages/game/ 的,抽到 test/ 目录后重写为 ../lib/;
+// 'wx' 模块在 Node 中不存在,替换为存根
+const code = match[1]
+  .replace(/from '\.\.\/\.\.\/lib\//g, "from '../lib/")
+  .replace("import wx from 'wx';", 'const wx = globalThis.__wxStub;');
 const extractedPath = fileURLToPath(new URL('./_page.extracted.mjs', import.meta.url));
 writeFileSync(extractedPath, code, 'utf8');
 
@@ -40,6 +55,8 @@ page.setData = function (obj, cb) {
 };
 
 const key = (code) => ({ code, prevented: false, preventDefault() { this.prevented = true; } });
+const SIGN_KEY = 'sokoban.verticalSign';
+const FAKE_POSE = { yaw: 0, pitch: 0, roll: 0, up: { x: 0, y: 1, z: 0 } };
 
 console.log('[page smoke]');
 
@@ -52,7 +69,7 @@ check('board sized', page.data.boardW > 0 && page.data.boardH > 0 && page.data.c
 check('walls rendered', page.data.wallCells.length > 0);
 check('one box one target', page.data.boxViews.length === 1 && page.data.targetCells.length === 1);
 
-// 开始游戏
+// 开始游戏(按键模式:无校准倒计时,直接开始)
 let e = key('Enter');
 page.onKeyUp(e);
 check('enter starts game', page.data.phase === 'play' && e.prevented);
@@ -105,9 +122,10 @@ check('query level start', page.data.levelNo === '03' && page.data.levelName ===
 page.onLoad({ level: 99 });
 check('bad query level falls back', page.data.levelNo === '01');
 
-// ---- 头控模式:校准倒计时流程(Node 无传感器,手动切到 head 模式驱动) ----
+// ---- 头控模式:校准倒计时 + 首次低头校准(手动切 head 模式,注入姿态基线) ----
 page.onLoad({});
 page.data.mode = 'head';
+page.lastPose = FAKE_POSE; // 模拟已收到姿态数据
 
 e = key('Enter');
 page.onKeyUp(e);
@@ -121,11 +139,23 @@ check('input ignored during calib', page.data.phase === 'calib' && e.prevented);
 await sleep(1150);
 check('countdown ticks to 2', page.data.countdownText === '2');
 
-await sleep(2200); // 累计约 3.3s
-check('calib finishes into play', page.data.phase === 'play');
-check('calib done hint', page.data.statusText.indexOf('校准完成') === 0);
+await sleep(2200); // 累计约 3.3s:首次使用,进入低头校准
+check('calib finishes into probe', page.data.phase === 'probe');
 
-// 游戏中单击 => 2 秒重新校准
+e = key('Enter'); // 低头校准期间输入被忽略
+page.onKeyUp(e);
+check('input ignored during probe', page.data.phase === 'probe' && e.prevented);
+
+// 模拟低头:原始垂直信号 +12,连续 3 帧
+page.probeDetect(12);
+page.probeDetect(12);
+check('probe needs consecutive frames', page.data.phase === 'probe');
+page.probeDetect(12);
+check('probe learns sign and starts', page.data.phase === 'play');
+check('probe stored sign -1', __store[SIGN_KEY] === -1);
+check('probe done hint', page.data.statusText.indexOf('方向校准完成') === 0);
+
+// 游戏中单击 => 2 秒重新校准(已有方向,不再低头校准)
 e = key('Enter');
 page.onKeyUp(e);
 check('recenter enters calib at 2', page.data.phase === 'calib' && page.data.countdownText === '2');
@@ -133,6 +163,22 @@ check('recenter enters calib at 2', page.data.phase === 'calib' && page.data.cou
 // 校准中切后台 => 回到开始页
 page.onHide();
 check('hide during calib returns to ready', page.data.phase === 'ready');
+
+// ---- 已学习方向:再次开始跳过低头校准 ----
+page.onLoad({});
+page.data.mode = 'head';
+page.lastPose = FAKE_POSE;
+page.onKeyUp(key('Enter'));
+await sleep(3400);
+check('stored sign skips probe', page.data.phase === 'play');
+
+// ---- 开始页后滑:重置方向校准 ----
+page.onLoad({});
+page.data.mode = 'head';
+e = key('ArrowDown');
+page.onKeyUp(e);
+check('ready reset clears stored sign', !(SIGN_KEY in __store) && e.prevented);
+check('reset hint shown', page.data.statusText.indexOf('上下方向已重置') === 0);
 
 // 生命周期清理不抛错
 page.onHide();
