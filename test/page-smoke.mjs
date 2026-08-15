@@ -155,6 +155,13 @@ check('fallback keys mode', page.data.mode === 'keys');
 check('voice control available', page.data.voiceSupported === true && page.data.voiceStatus === '聆听中');
 check('level 1 loaded', page.data.levelNo === '01' && page.data.levelName === 'INTRO');
 check('board sized', page.data.boardW > 0 && page.data.boardH > 0 && page.data.cell >= 30);
+// 棋子留白必须是按格子算出的像素:用百分比会相对棋盘宽度计算,把棋子压没
+check(
+  'piece padding is pixel-based and leaves visible body',
+  typeof page.data.piecePad === 'number' &&
+    page.data.piecePad >= 2 &&
+    page.data.cell - page.data.piecePad * 2 >= 8
+);
 check('walls rendered', page.data.wallCells.length > 0);
 check('one box one target', page.data.boxViews.length === 1 && page.data.targetCells.length === 1);
 

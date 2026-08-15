@@ -142,6 +142,7 @@ export default {
     boardW: 0,
     boardH: 0,
     cell: 32,
+    piecePad: 4,            // 棋子内缩留白(px,按格子尺寸算)
     wallCells: [],
     targetCells: [],
     boxViews: [],
@@ -883,6 +884,8 @@ export default {
       boardW: game.width * cell,
       boardH: game.height * cell,
       cell,
+      // 棋子内缩 ~12%,至少留 2px;必须算成像素——百分比 padding 会按棋盘宽度算
+      piecePad: Math.max(2, Math.round(cell * 0.12)),
       wallCells,
       targetCells,
       boxViews: this.buildBoxViews(cell),
@@ -1390,7 +1393,7 @@ export default {
           class="piece box"
           ink:for="{{ boxViews }}"
           ink:key="id"
-          style="width: {{ cell }}px; height: {{ cell }}px; transform: translate({{ item.tx }}px, {{ item.ty }}px);"
+          style="width: {{ cell }}px; height: {{ cell }}px; padding: {{ piecePad }}px; transform: translate({{ item.tx }}px, {{ item.ty }}px);"
         >
           <view class="box-body {{ item.onTarget ? 'box-body-on' : '' }} {{ item.dead ? 'box-body-dead' : '' }}">
             <view class="box-mark" ink:if="{{ item.onTarget }}"></view>
@@ -1399,7 +1402,7 @@ export default {
 
         <view
           class="piece player"
-          style="width: {{ cell }}px; height: {{ cell }}px; transform: translate({{ playerView.tx }}px, {{ playerView.ty }}px);"
+          style="width: {{ cell }}px; height: {{ cell }}px; padding: {{ piecePad }}px; transform: translate({{ playerView.tx }}px, {{ playerView.ty }}px);"
         >
           <view class="player-ring">
             <view class="player-tick tick-{{ facing }}"></view>
@@ -1641,11 +1644,9 @@ export default {
   transition: transform 150ms cubic-bezier(0.16, 1, 0.3, 1);
 }
 
-/* 箱体:内缩留白 + 1px 72% 边框 + 12% 填充
-   留白用百分比,小格子(最窄关卡 17px)下箱子不会被固定 4px 挤得过小 */
-.box {
-  padding: 12%;
-}
+/* 箱体:1px 72% 边框 + 12% 填充。
+   内缩留白由 JS 按格子尺寸算成像素后经 inline style 传入 ——
+   百分比 padding 会相对"父元素(整个棋盘)"计算,曾导致棋子被压没 */
 
 .box-body {
   display: flex;
@@ -1676,9 +1677,6 @@ export default {
 }
 
 /* 小人:2px 全亮圆环(强焦点),环内亮条指示当前朝向 */
-.player {
-  padding: 12%;
-}
 
 .player-ring {
   position: relative;
