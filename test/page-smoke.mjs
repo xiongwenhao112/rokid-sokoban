@@ -199,6 +199,17 @@ page.onKeyUp(key('Enter'));
 await sleep(3400);
 check('stored sign skips probe', page.data.phase === 'play');
 
+// ---- 每关开局校准(头控模式,顶部横幅倒计时) ----
+page.nextLevel();
+check(
+  'head next level enters calib',
+  page.data.phase === 'calib' &&
+    page.data.introShow === false &&
+    page.data.guideText.indexOf('校准中 3') === 0
+);
+await sleep(3400);
+check('level-start calib finishes into play', page.data.phase === 'play');
+
 // ---- 宿主焦点:失焦暂停头控 ----
 page.onHostBlur();
 check('host blur locks head input', page.hostFocused === false && page.data.headReady === false);

@@ -331,9 +331,11 @@ export default {
       this.stepDir(r.dir);
     }
 
-    // 自动校准完成:顶部提示解锁,可继续推
+    // 顶部状态:锁定等待期常显「等待校准」;校准完成切换为解锁提示
     if (r.event === 'rescued') {
       this.showGuide('done', '已重新校准 · 可以推了', '');
+    } else if (!r.armed) {
+      this.showGuide('need', '等待校准', '');
     }
 
     // 就绪点即时同步:解锁亮 / 锁定灭
@@ -380,17 +382,17 @@ export default {
   },
 
   // 带倒计时的校准:提示目视前方,期间持续采样,结束时用平均姿态做基准
-  beginCalibration(seconds) {
-    const fromPlay = this.data.phase === 'play';
+  // useBanner: true = 顶部横幅倒计时(游戏中重校准 / 每关开局),不弹面板;
+  //            false = 在玩法介绍面板内倒计时(首次进入游戏)
+  beginCalibration(seconds, useBanner) {
     this.cancelCalibration();
     this.showGuide('', '', '');
     this.calibSamples = [];
     this.calibRemaining = seconds;
-    this.calibInBanner = fromPlay;
-    if (fromPlay) {
-      // 游戏中重新校准:不弹面板打断画面,屏幕中央显示倒计时
+    this.calibInBanner = !!useBanner;
+    if (useBanner) {
       this.setData({ phase: 'calib', headDir: '' });
-      this.showGuide('need', '校准中 ' + seconds, '');
+      this.showGuide('need', '校准中 ' + seconds + ' · 请目视前方', '');
     } else {
       // 开始流程:在玩法介绍面板内原地倒计时
       this.setData({
@@ -405,7 +407,7 @@ export default {
       this.calibRemaining -= 1;
       if (this.calibRemaining >= 1) {
         if (this.calibInBanner) {
-          this.showGuide('need', '校准中 ' + this.calibRemaining, '');
+          this.showGuide('need', '校准中 ' + this.calibRemaining + ' · 请目视前方', '');
         } else {
           this.setData({ introAction: '校准中 ' + this.calibRemaining + ' · 请目视前方,保持不动' });
         }
@@ -709,8 +711,12 @@ export default {
     } else {
       this.loadLevel(next);
     }
-    // 关卡间沿用现有校准基准,不重复倒计时;需要时单击随时重新校准
-    this.enterPlay();
+    // 每关开局重新校准:顶部横幅倒计时,目视前方重定零点(按键模式无需校准)
+    if (this.data.mode === 'head') {
+      this.beginCalibration(CALIB_SECONDS_START, true);
+    } else {
+      this.enterPlay();
+    }
   },
 
   rotateFacing(clockwise) {
@@ -818,7 +824,7 @@ export default {
     if (mode === 'head') {
       if (code === 'Enter') {
         event.preventDefault();
-        this.beginCalibration(CALIB_SECONDS_RECENTER);
+        this.beginCalibration(CALIB_SECONDS_RECENTER, true);
       } else if (code === 'ArrowUp') {
         event.preventDefault();
         this.undoMove();
@@ -927,7 +933,7 @@ export default {
         <text class="panel-kicker">HEAD-CONTROLLED SOKOBAN</text>
         <text class="panel-title">推箱子</text>
         <text class="panel-line" ink:if="{{ mode === 'head' }}">转头 / 抬头低头 = 上下左右移动推箱</text>
-        <text class="panel-line" ink:if="{{ mode === 'head' }}">走一步 → 停稳约 1.5 秒自动就绪 → 再走</text>
+        <text class="panel-line" ink:if="{{ mode === 'head' }}">走一步 → 停稳约 1 秒自动就绪 → 再走</text>
         <text class="panel-line" ink:if="{{ mode === 'head' }}">单击 重新校准 · 前滑 撤销 · 后滑 重开</text>
         <text class="panel-line" ink:if="{{ mode === 'keys' }}">前滑 前进 · 后滑 转向 · 单击 撤销</text>
         <view class="panel-divider"></view>
