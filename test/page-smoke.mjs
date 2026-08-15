@@ -33,6 +33,45 @@ globalThis.Sound = class {
   destroy() {}
 };
 
+// 语音识别存根:验证方向指令、监听启停和后台暂停
+const recognitions = [];
+globalThis.SpeechRecognition = class {
+  constructor() {
+    this.starts = 0;
+    this.aborts = 0;
+    this.active = false;
+    this.rejectMode = null;
+    recognitions.push(this);
+  }
+  start() {
+    this.starts += 1;
+    // rejectMode 模拟宿主拒绝:'throw' = 非交互调用点抛 InvalidStateError
+    if (this.rejectMode === 'throw') {
+      throw new Error('InvalidStateError');
+    }
+    if (this.rejectMode === 'error') {
+      if (this.onerror) this.onerror({ error: 'not-allowed' });
+      return;
+    }
+    this.active = true;
+    if (this.onstart) this.onstart();
+  }
+  abort() {
+    this.aborts += 1;
+    const wasActive = this.active;
+    this.active = false;
+    if (wasActive && this.onend) this.onend();
+  }
+  emitResult(transcript) {
+    if (this.onresult) {
+      this.onresult({
+        resultIndex: 0,
+        results: [[{ transcript }]],
+      });
+    }
+  }
+};
+
 // wx 存根:模拟本地存储,供页面代码使用并供断言检查
 const __store = {};
 globalThis.__wxStub = {
@@ -77,6 +116,7 @@ console.log('[page smoke]');
 page.onLoad({});
 check('boot to ready', page.data.phase === 'ready');
 check('fallback keys mode', page.data.mode === 'keys');
+check('voice control available', page.data.voiceSupported === true && page.data.voiceStatus === '待命');
 check('intro panel visible on ready', page.data.introShow === true && page.data.introAction.length > 0);
 check('level 1 loaded', page.data.levelNo === '01' && page.data.levelName === 'INTRO');
 check('board sized', page.data.boardW > 0 && page.data.boardH > 0 && page.data.cell >= 30);
@@ -134,9 +174,88 @@ const movesBefore = page.data.movesText;
 page.onKeyUp(key('Enter'));
 check('undo after moves', page.data.statusText === '已撤销一步' && page.data.movesText !== movesBefore);
 
+// 语音控制:进关后自动监听,"向上"与镜腿移动走同一条游戏逻辑
+page.onLoad({ level: 1 });
+page.onKeyUp(key('Enter'));
+await sleep(20);
+const voice = recognitions.at(-1);
+check('voice starts listening in play', voice && voice.starts > 0 && page.data.voiceListening === true);
+const beforeVoiceTy = page.data.playerView.ty;
+voice.emitResult('向上');
+check(
+  'voice up moves player',
+  page.data.playerView.ty === beforeVoiceTy - page.data.cell && page.data.voiceStatus === '识别:上'
+);
+voice.emitResult('今天天气');
+check('voice ignores non-direction', page.data.voiceDir === 'NONE' && page.data.voiceStatus === '请说 上/下/左/右');
+
+// 同音字容错:「右」常被识别成「有」;长句里的常用字不应误触发
+const beforeHomophoneTx = page.data.playerView.tx;
+voice.emitResult('有');
+check('homophone 有 moves right', page.data.playerView.tx === beforeHomophoneTx + page.data.cell);
+const beforeLongTx = page.data.playerView.tx;
+voice.emitResult('我没有听清楚');
+check('long sentence with 有 ignored', page.data.playerView.tx === beforeLongTx && page.data.voiceDir === 'NONE');
+voice.emitResult('右边');
+check('右边 still works', page.data.playerView.tx === beforeLongTx + page.data.cell);
+
+// 语音指令:撤销 / 重开本关 / 重新游戏(游戏中均可用)
+const movesBeforeUndo = page.data.movesText;
+voice.emitResult('撤销');
+check('voice undo works', page.data.voiceDir === 'UNDO' && page.data.movesText !== movesBeforeUndo);
+voice.emitResult('重来');
+check('voice replay level works', page.data.voiceDir === 'REPLAY' && page.data.movesText === '000');
+page.onLoad({ level: 2 });
+page.onKeyUp(key('Enter'));
+await sleep(20);
+const voice2 = recognitions.at(-1);
+voice2.emitResult('重新游戏');
+check('voice restart game works in play', page.data.levelNo === '01');
+const voiceNow = recognitions.at(-1);
+const abortsBeforeBlur = voiceNow.aborts;
+const startsBeforeBlur = voiceNow.starts;
+page.onHostBlur();
+check('voice pauses on host blur', voiceNow.aborts > abortsBeforeBlur && page.data.voiceListening === false);
+page.onHostFocus();
+await sleep(20);
+check('voice resumes on host focus', voiceNow.starts > startsBeforeBlur && page.data.voiceListening === true);
+
+// 同音字容错:ASR 常把「右」听成「有/又/游」,但常用双字词不能误触发
+check('voice homophone 有 => right', page.voiceDirection('有') === 'right');
+check('voice homophone 又/游 => right', page.voiceDirection('又') === 'right' && page.voiceDirection('游') === 'right');
+check('voice homophone 做/坐 => left', page.voiceDirection('做') === 'left' && page.voiceDirection('坐') === 'left');
+check('voice homophone 尚 => up, 夏 => down', page.voiceDirection('尚') === 'up' && page.voiceDirection('夏') === 'down');
+check('voice tolerates 语气词 右啊', page.voiceDirection('右啊') === 'right');
+check('voice strong 右边/往右 => right', page.voiceDirection('右边') === 'right' && page.voiceDirection('往右') === 'right');
+check(
+  'voice rejects common words',
+  page.voiceDirection('工作') === null && page.voiceDirection('没有') === null && page.voiceDirection('游戏') === null
+);
+
+// 宿主拒绝(非交互调用点)时应退避熔断,不刷错误;单击镜腿可恢复
+page.onLoad({ level: 1 });
+page.onKeyUp(key('Enter'));
+await sleep(20);
+const v2 = recognitions.at(-1);
+v2.abort();
+v2.rejectMode = 'throw';
+page.startVoiceRecognition();
+page.startVoiceRecognition();
+check('voice breaks circuit after repeated rejects', page.data.voiceStatus === '单击镜腿开启');
+const startsAfterBreak = v2.starts;
+page.startVoiceRecognition();
+page.startVoiceRecognition();
+check('no retry storm after circuit break', v2.starts === startsAfterBreak);
+v2.rejectMode = null;
+page.onKeyUp(key('Enter')); // 单击镜腿:交互调用点,解除熔断并重启
+check(
+  'single click re-arms voice',
+  v2.starts > startsAfterBreak && page.data.voiceListening === true && page.data.voiceStatus === '聆听中'
+);
+
 // 指定关卡启动 + 进度续玩
 page.onLoad({ level: 3 });
-check('query level start', page.data.levelNo === '03' && page.data.levelName === 'CORRIDOR');
+check('query level start', page.data.levelNo === '03' && page.data.levelName === 'TRIPLET');
 page.onLoad({});
 check('resume from saved progress', page.data.levelNo === '03');
 page.onLoad({ level: 99 });
@@ -232,6 +351,16 @@ page.onKeyUp(e);
 check('ready reset clears stored sign', !(SIGN_KEY in __store) && e.prevented);
 check('reset hint shown', page.data.introHint.indexOf('已重置方向校准') === 0);
 
+// ---- 开始页前滑:清除进度,从第 1 关开始 ----
+page.onLoad({ level: 4 });
+check('level 4 loaded before reset', page.data.levelNo === '04');
+e = key('ArrowUp');
+page.onKeyUp(e);
+check(
+  'ready swipe-forward restarts whole game',
+  page.data.levelNo === '01' && page.data.introHint.indexOf('已重置进度') === 0 && e.prevented
+);
+
 // ---- 中央提示横幅状态机 ----
 page.showGuide('need', '校准中 2', '');
 check('guide banner shows', page.data.guideShow === true && page.data.guideDone === false && page.data.guideText === '校准中 2');
@@ -239,6 +368,15 @@ page.showGuide('done', '自动校准', '');
 check('guide done state', page.data.guideShow === true && page.data.guideDone === true && page.data.guideText === '自动校准');
 await sleep(1000);
 check('guide auto hides after done', page.data.guideShow === false && page.data.guideText === '');
+
+// 全部通关后,单击或语音“重新游戏”都从第 1 关重新开始
+page.data.mode = 'keys';
+page.data.phase = 'clear';
+page.onKeyUp(key('Enter'));
+check('clear screen restarts game', page.data.phase === 'play' && page.data.levelNo === '01' && page.data.movesText === '000');
+page.data.phase = 'clear';
+page.onVoiceResult({ resultIndex: 0, results: [[{ transcript: '重新游戏' }]] });
+check('voice restarts game', page.data.phase === 'play' && page.data.levelNo === '01' && page.data.movesText === '000');
 
 // 生命周期清理不抛错
 page.onHide();

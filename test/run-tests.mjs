@@ -38,7 +38,7 @@ function stateKey(player, boxes) {
   return player.x + ',' + player.y + '|' + parts.join(';');
 }
 
-function solve(rows, maxNodes = 400000) {
+function solve(rows, maxNodes = 600000) {
   const start = parseLevel(rows);
   if (isWin(start)) {
     return { solvable: true, pushes: 0, moves: 0 };
@@ -81,6 +81,8 @@ function solve(rows, maxNodes = 400000) {
 
 // ---------- 1. 关卡可解性 ----------
 console.log('[levels]');
+check('10 levels defined', LEVELS.length === 10, 'count=' + LEVELS.length);
+const allPushes = [];
 for (const level of LEVELS) {
   const t0 = Date.now();
   const r = solve(level.rows);
@@ -90,11 +92,17 @@ for (const level of LEVELS) {
     'nodes=' + r.nodes
   );
   if (r.solvable) {
+    allPushes.push(r.pushes);
     console.log(
       '       moves=' + r.moves + ' pushes=' + r.pushes + ' (' + (Date.now() - t0) + 'ms)'
     );
   }
 }
+check(
+  'all 10 levels increase in push difficulty',
+  allPushes.length === 10 && allPushes.every((count, index) => index === 0 || count > allPushes[index - 1]),
+  'pushes=' + allPushes.join(',')
+);
 
 // ---------- 2. 引擎行为 ----------
 console.log('[engine]');

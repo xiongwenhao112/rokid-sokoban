@@ -1,7 +1,7 @@
 <script type="application/json" def>
 {
   "navigationBarTitleText": "推箱子",
-  "description": "头控推箱子游戏页面:校准正视方向后,通过左右转头和抬头低头控制小人上下左右移动推箱子,把所有箱子推到目标点过关。共 5 关,支持镜腿单击重新校准、滑动撤销与重开;传感器不可用时自动切换为按键模式。",
+  "description": "头控加语音推箱子游戏页面:校准正视方向后可通过左右转头和抬头低头移动,也可直接说上、下、左、右控制小人推箱子。共 10 关,支持镜腿单击重新校准、滑动撤销与重开;姿态传感器不可用时自动切换为按键模式。",
   "schema": {
     "data": {
       "type": "object",
@@ -9,8 +9,8 @@
         "level": {
           "type": "number",
           "minimum": 1,
-          "maximum": 5,
-          "description": "起始关卡序号,1 到 5,默认从第 1 关开始"
+          "maximum": 10,
+          "description": "起始关卡序号,1 到 10,默认从第 1 关开始"
         }
       }
     }
@@ -37,8 +37,8 @@ import {
   DIR_DELTA,
 } from '../../lib/headctl.js';
 
-const BOARD_MAX_W = 428;
-const BOARD_MAX_H = 252;
+const BOARD_MAX_W = 318;  // 480 - 左右安全边距 - 左侧玩法栏(118) - 间距
+const BOARD_MAX_H = 266;
 const MAX_CELL = 34;
 const SENSOR_HZ = 60;
 const HUD_MS = 150;
@@ -66,6 +66,26 @@ const DIR_LABEL = {
   left: 'LEFT',
   right: 'RIGHT',
 };
+
+const DIR_CN = {
+  up: '上',
+  down: '下',
+  left: '左',
+  right: '右',
+};
+
+// 语音状态文案(中文,直接显示在控制面板)
+const VOICE_TEXT = {
+  ready: '待命',
+  listening: '聆听中',
+  paused: '已暂停',
+  unavailable: '不支持',
+  retry: '重试中',
+  blocked: '单击镜腿开启',
+  hint: '请说 上/下/左/右',
+};
+const VOICE_FAIL_LIMIT = 1;    // 被宿主拒绝一次即熔断,避免反复触发系统提示
+const VOICE_RESTART_MS = 800;  // 自动续期延迟(过短会被宿主判为并发请求)
 
 
 function pad3(value) {
@@ -96,7 +116,7 @@ export default {
     levelIndex: 0,
     levelName: '',
     levelNo: '01',
-    levelTotal: '05',
+    levelTotal: '10',
     movesText: '000',
     pushesText: '000',
     statusText: '',
@@ -113,6 +133,11 @@ export default {
     headReady: true,        // 就绪点:解锁(可走)时亮
     headYawText: '+00',
     headPitchText: '+00',
+    voiceSupported: false,
+    voiceListening: false,
+    voiceStatus: '未开启',
+    voiceText: '',
+    voiceDir: '',
     guideShow: false,       // 顶部回正引导横幅是否可见(JS 计算,模板零逻辑)
     guideDone: false,       // done 态(已回正/已自动校准,短暂显示)
     guideText: '',
@@ -133,9 +158,17 @@ export default {
     this.probeTimer = null;
     this.probeHits = 0;
     this.guideTimer = null;
+    this.voiceRestartTimer = null;
+    this.voiceWanted = false;
+    this.voiceStarting = false;
+    this.voiceFailStreak = 0;
+    this.voiceBlocked = false;
+    this.voiceEverStarted = false;
+    this.pageVisible = true;
     this.calibInBanner = false;
     this.hostFocused = true;
     this.initSfx();
+    const voiceReady = this.setupVoice();
 
     // 读取已学习的上下方向(首次"低头校准"的结果)
     let storedSign = 0;
@@ -172,25 +205,34 @@ export default {
     this.setData({
       phase: 'ready',
       mode: sensorReady ? 'head' : 'keys',
+      voiceSupported: voiceReady,
+      voiceListening: false,
+      voiceStatus: voiceReady ? VOICE_TEXT.ready : VOICE_TEXT.unavailable,
+      voiceText: '',
+      voiceDir: '',
       statusText: '',
       introShow: true,
       introAction: sensorReady ? '单击镜腿开始' : '单击开始(按键模式)',
       introHint: sensorReady
-        ? '上下反了?此页后滑重置方向校准'
-        : '未检测到姿态传感器,已自动切换按键模式',
+        ? '前滑 从第 1 关开始 · 后滑 重置方向校准'
+        : '未检测到姿态传感器 · 前滑 从第 1 关开始',
     });
   },
 
   onShow() {
+    this.pageVisible = true;
     if (this.sensor && this.data.mode === 'head') {
       try {
-        this.sensor.start();
+      this.sensor.start();
       } catch (_error) {}
     }
+    this.startVoiceRecognition();
   },
 
   onHide() {
+    this.pageVisible = false;
     this.stopSensor();
+    this.pauseVoiceRecognition();
     if (this.data.phase === 'calib' || this.data.phase === 'probe') {
       this.cancelCalibration();
       this.cancelProbe();
@@ -201,7 +243,7 @@ export default {
         statusText: '',
         introShow: true,
         introAction: '单击镜腿开始',
-        introHint: '上下反了?此页后滑重置方向校准',
+        introHint: '前滑 从第 1 关开始 · 后滑 重置方向校准',
       });
     }
   },
@@ -218,12 +260,14 @@ export default {
     this.cancelCalibration();
     this.cancelProbe();
     this.disposeSensor();
+    this.disposeVoice();
     this.disposeSfx();
   },
 
   // 宿主焦点:失焦暂停头控,回焦后由自动校准重新定零
   onHostBlur() {
     this.hostFocused = false;
+    this.pauseVoiceRecognition();
     if (this.data.phase === 'calib' || this.data.phase === 'probe') {
       this.cancelCalibration();
       this.cancelProbe();
@@ -244,6 +288,7 @@ export default {
 
   onHostFocus() {
     this.hostFocused = true;
+    this.startVoiceRecognition();
   },
 
   // ---------- 传感器与头控 ----------
@@ -292,6 +337,248 @@ export default {
   disposeSensor() {
     this.stopSensor();
     this.sensor = null;
+  },
+
+  // ---------- 语音控制 ----------
+
+  setupVoice() {
+    const Recognition =
+      typeof SpeechRecognition !== 'undefined'
+        ? SpeechRecognition
+        : typeof webkitSpeechRecognition !== 'undefined'
+          ? webkitSpeechRecognition
+          : null;
+    if (!Recognition) {
+      return false;
+    }
+    try {
+      const recognition = new Recognition();
+      recognition.lang = 'zh-CN';
+      // 连续模式:一轮会话内可多次出结果,避免每识别一句就要重启
+      // (重启是非交互调用点,会被宿主拒绝 —— 正是"只能说一次"的原因)
+      recognition.continuous = true;
+      recognition.interimResults = false;
+      recognition.maxAlternatives = 1;
+      recognition.onstart = () => {
+        this.voiceStarting = false;
+        this.voiceFailStreak = 0;
+        this.voiceBlocked = false;
+        this.setData({ voiceListening: true, voiceStatus: VOICE_TEXT.listening });
+      };
+      recognition.onresult = (event) => {
+        this.onVoiceResult(event);
+      };
+      recognition.onerror = () => {
+        this.voiceStarting = false;
+        this.noteVoiceFailure();
+      };
+      recognition.onend = () => {
+        this.voiceStarting = false;
+        this.setData({ voiceListening: false });
+        // 仅在成功启动过且未熔断时自动续期,避免被宿主拒绝后反复重试刷错误
+        if (!this.voiceBlocked && this.voiceEverStarted) {
+          this.scheduleVoiceRestart();
+        }
+      };
+      this.voice = recognition;
+      return true;
+    } catch (_error) {
+      this.voice = null;
+      return false;
+    }
+  },
+
+  // 宿主要求"界面处于可交互状态"才允许开始识别,被拒绝时退避并熔断,
+  // 改由用户单击镜腿(真正的交互调用点)重新开启
+  noteVoiceFailure() {
+    this.voiceFailStreak = (this.voiceFailStreak || 0) + 1;
+    if (this.voiceRestartTimer) {
+      clearTimeout(this.voiceRestartTimer);
+      this.voiceRestartTimer = null;
+    }
+    if (this.voiceFailStreak >= VOICE_FAIL_LIMIT) {
+      this.voiceBlocked = true;
+      this.voiceWanted = false;
+      this.setData({ voiceListening: false, voiceStatus: VOICE_TEXT.blocked });
+      return;
+    }
+    this.setData({ voiceListening: false, voiceStatus: VOICE_TEXT.retry });
+    this.scheduleVoiceRestart();
+  },
+
+  // fromUser=true 表示来自镜腿按键等交互调用点,可解除熔断重新尝试
+  startVoiceRecognition(fromUser) {
+    if (fromUser) {
+      this.voiceBlocked = false;
+      this.voiceFailStreak = 0;
+      this.voiceWanted = !!this.voice;
+    }
+    const canListen = this.data.phase === 'play' || this.data.phase === 'clear';
+    if (
+      !this.voice ||
+      !this.voiceWanted ||
+      this.voiceBlocked ||
+      !this.pageVisible ||
+      !this.hostFocused ||
+      !canListen ||
+      this.data.voiceListening ||
+      this.voiceStarting
+    ) {
+      return;
+    }
+    try {
+      this.voiceStarting = true;
+      this.voice.start();
+      this.voiceEverStarted = true;
+    } catch (_error) {
+      // 非交互调用点会抛 InvalidStateError,按失败退避处理
+      this.voiceStarting = false;
+      this.noteVoiceFailure();
+    }
+  },
+
+  // 解除熔断并标记"希望监听",进入游戏后由 enterPlay 尝试启动
+  armVoice() {
+    if (!this.voice) {
+      return;
+    }
+    this.voiceBlocked = false;
+    this.voiceFailStreak = 0;
+    this.voiceWanted = true;
+  },
+
+  scheduleVoiceRestart() {
+    if (this.voiceRestartTimer || this.voiceBlocked) {
+      return;
+    }
+    this.voiceRestartTimer = setTimeout(() => {
+      this.voiceRestartTimer = null;
+      this.startVoiceRecognition();
+    }, VOICE_RESTART_MS);
+  },
+
+  pauseVoiceRecognition() {
+    if (this.voiceRestartTimer) {
+      clearTimeout(this.voiceRestartTimer);
+      this.voiceRestartTimer = null;
+    }
+    if (this.voice) {
+      try {
+        this.voice.abort();
+      } catch (_error) {}
+    }
+    if (this.data.voiceListening) {
+      this.setData({ voiceListening: false, voiceStatus: VOICE_TEXT.paused });
+    }
+  },
+
+  stopVoiceRecognition() {
+    this.voiceWanted = false;
+    this.pauseVoiceRecognition();
+    if (this.data.voiceSupported) {
+      this.setData({ voiceStatus: VOICE_TEXT.ready });
+    }
+  },
+
+  disposeVoice() {
+    this.stopVoiceRecognition();
+    this.voiceStarting = false;
+    if (this.voice) {
+      this.voice.onstart = null;
+      this.voice.onresult = null;
+      this.voice.onerror = null;
+      this.voice.onend = null;
+    }
+    this.voice = null;
+  },
+
+  // 方向匹配:先按精确词,再对短句放宽到同音/近音字
+  // (中文 ASR 常把「右」听成「有/又」、「左」听成「做/作」)
+  voiceDirection(text) {
+    const t = String(text || '')
+      .toLowerCase()
+      .replace(/[\s，。！？、,.!?]/g, '')
+      .replace(/[啊哦呀吧嗯呢哈]/g, ''); // 去掉语气词,让"右啊"仍按单字同音处理
+    if (!t) {
+      return null;
+    }
+    if (/(向上|往上|上边|上面|抬头|上)/.test(t)) {
+      return 'up';
+    }
+    if (/(向下|往下|下边|下面|低头|下)/.test(t)) {
+      return 'down';
+    }
+    if (/(向左|往左|左边|左面|左)/.test(t)) {
+      return 'left';
+    }
+    if (/(向右|往右|右边|右面|右)/.test(t)) {
+      return 'right';
+    }
+    // 只对单字做同音容错:ASR 常把"右"听成"有/又/游"、"左"听成"做/坐"。
+    // 限制为单字可避免"工作""没有"这类常用双字词误触发。
+    if (t.length === 1) {
+      // you:右/有/又/游/由/油/佑/优/柚
+      if (/(有|又|游|由|油|佑|优|柚|you)/.test(t)) {
+        return 'right';
+      }
+      // zuo:左/做/作/坐/昨/佐
+      if (/(做|作|坐|昨|佐|zuo)/.test(t)) {
+        return 'left';
+      }
+      // shang:上/尚/赏/伤/裳
+      if (/(尚|赏|伤|裳|shang)/.test(t)) {
+        return 'up';
+      }
+      // xia:下/夏/吓/虾/瞎
+      if (/(夏|吓|虾|瞎|xia)/.test(t)) {
+        return 'down';
+      }
+    }
+    return null;
+  },
+
+  onVoiceResult(event) {
+    if (!event || !event.results) {
+      return;
+    }
+    let transcript = '';
+    const start = Number.isFinite(event.resultIndex) ? event.resultIndex : 0;
+    for (let i = start; i < event.results.length; i += 1) {
+      const result = event.results[i];
+      if (result && result[0] && typeof result[0].transcript === 'string') {
+        transcript += result[0].transcript;
+      }
+    }
+    transcript = transcript.trim();
+    if (!transcript) {
+      return;
+    }
+    const normalized = transcript.toLowerCase().replace(/[\s，。！？、,.!?]/g, '');
+    // 「重新游戏」在任何阶段可用(含游戏中),「重来 / 重玩本关」重开当前关
+    if (/(重新游戏|重新开始|重开游戏|从头开始)/.test(normalized)) {
+      this.setData({ voiceText: transcript.slice(-16), voiceDir: 'RESTART', voiceStatus: '重新游戏' });
+      this.restartGame();
+      return;
+    }
+    if (/(重来|重玩|重开本关|再来一次)/.test(normalized) && this.data.phase === 'play') {
+      this.setData({ voiceText: transcript.slice(-16), voiceDir: 'REPLAY', voiceStatus: '重开本关' });
+      this.restartLevel();
+      return;
+    }
+    if (/(撤销|后退|回退|悔一步)/.test(normalized) && this.data.phase === 'play') {
+      this.setData({ voiceText: transcript.slice(-16), voiceDir: 'UNDO', voiceStatus: '撤销一步' });
+      this.undoMove();
+      return;
+    }
+    const dir = this.voiceDirection(transcript);
+    this.setData({
+      voiceText: transcript.slice(-16),
+      voiceDir: dir ? DIR_LABEL[dir] : 'NONE',
+      voiceStatus: dir ? '识别:' + DIR_CN[dir] : VOICE_TEXT.hint,
+    });
+    if (dir && this.data.phase === 'play') {
+      this.stepDir(dir, 'voice');
+    }
   },
 
   onSensorReading() {
@@ -509,6 +796,7 @@ export default {
 
   enterPlay(message) {
     this.showGuide('', '', '');
+    this.voiceWanted = !!this.voice;
     this.setData({
       phase: 'play',
       introShow: false,
@@ -520,6 +808,7 @@ export default {
           ? '转头/抬头低头移动 · 单击重新校准 · 前滑撤销 · 后滑重开'
           : '按键模式:前滑前进 · 后滑转向 · 单击撤销'),
     });
+    this.startVoiceRecognition();
   },
 
   // ---------- 关卡与渲染 ----------
@@ -620,7 +909,7 @@ export default {
     }
   },
 
-  stepDir(dir) {
+  stepDir(dir, source) {
     const delta = DIR_DELTA[dir];
     if (!delta || !this.game || this.data.phase !== 'play') {
       return;
@@ -662,9 +951,13 @@ export default {
     } else if (r.deadlock) {
       statusText = 'DEADLOCK · 箱子进死角,请撤销';
     }
+    if (source === 'voice' && statusText === '') {
+      statusText = 'VOICE · ' + DIR_LABEL[dir];
+    }
     this.refreshPieces({ facing: dir, statusText });
 
     if (r.win) {
+      this.stopVoiceRecognition();
       if (this.winTimer) {
         clearTimeout(this.winTimer);
       }
@@ -678,6 +971,7 @@ export default {
   handleWin() {
     const game = this.game;
     const isLast = this.data.levelIndex + 1 >= LEVELS.length;
+    this.stopVoiceRecognition();
     this.showGuide('', '', '');
     this.setData({
       phase: isLast ? 'clear' : 'win',
@@ -685,6 +979,10 @@ export default {
       winPushes: pad3(game.pushes),
       statusText: '',
     });
+    if (isLast && this.voice) {
+      this.voiceWanted = true;
+      setTimeout(() => this.startVoiceRecognition(), 0);
+    }
   },
 
   undoMove() {
@@ -702,6 +1000,20 @@ export default {
       phase: 'play',
       statusText: '本关已重开',
     });
+  },
+
+  restartGame() {
+    if (this.winTimer) {
+      clearTimeout(this.winTimer);
+      this.winTimer = null;
+    }
+    this.stopVoiceRecognition();
+    this.loadLevel(0);
+    if (this.data.mode === 'head') {
+      this.beginCalibration(CALIB_SECONDS_START, true);
+    } else {
+      this.enterPlay('重新游戏 · 第 1 关');
+    }
   },
 
   nextLevel() {
@@ -780,7 +1092,16 @@ export default {
     if (phase === 'ready') {
       if (code === 'Enter') {
         event.preventDefault();
+        this.armVoice();
         this.startGame();
+      } else if (code === 'ArrowUp') {
+        // 清除进度,从第 1 关重新开始(重开整个游戏的非语音入口)
+        event.preventDefault();
+        try {
+          wx.removeStorageSync(LEVEL_STORE_KEY);
+        } catch (_error) {}
+        this.loadLevel(0);
+        this.setData({ introHint: '已重置进度 · 将从第 1 关开始' });
       } else if (code === 'ArrowDown' && mode === 'head') {
         // 重置已学习的上下方向,下次开始将重新做低头校准
         event.preventDefault();
@@ -804,6 +1125,7 @@ export default {
     if (phase === 'win') {
       if (code === 'Enter') {
         event.preventDefault();
+        this.armVoice();
         this.nextLevel();
       }
       return;
@@ -812,7 +1134,8 @@ export default {
     if (phase === 'clear') {
       if (code === 'Enter') {
         event.preventDefault();
-        this.nextLevel();
+        this.armVoice();
+        this.restartGame();
       }
       return;
     }
@@ -824,6 +1147,8 @@ export default {
     if (mode === 'head') {
       if (code === 'Enter') {
         event.preventDefault();
+        // 按键回调是宿主认可的交互调用点,借这一下解除熔断并开启语音
+        this.startVoiceRecognition(true);
         this.beginCalibration(CALIB_SECONDS_RECENTER, true);
       } else if (code === 'ArrowUp') {
         event.preventDefault();
@@ -844,6 +1169,7 @@ export default {
       this.rotateFacing(true);
     } else if (code === 'Enter') {
       event.preventDefault();
+      this.startVoiceRecognition(true);
       this.undoMove();
     }
   },
@@ -875,7 +1201,62 @@ export default {
       </view>
     </view>
 
-    <view class="board-zone">
+    <view class="main-row">
+      <view class="side">
+        <text class="side-title">玩法</text>
+
+        <view class="side-item" ink:if="{{ mode === 'head' }}">
+          <text class="side-key">上下左右</text>
+          <text class="side-val">转头 / 说</text>
+        </view>
+        <view class="side-item" ink:if="{{ mode === 'head' }}">
+          <text class="side-key">撤销一步</text>
+          <text class="side-val">前滑</text>
+        </view>
+        <view class="side-item" ink:if="{{ mode === 'head' }}">
+          <text class="side-key">重开本关</text>
+          <text class="side-val">后滑</text>
+        </view>
+        <view class="side-item" ink:if="{{ mode === 'head' }}">
+          <text class="side-key">重开游戏</text>
+          <text class="side-val">说重新游戏</text>
+        </view>
+        <view class="side-item" ink:if="{{ mode === 'head' }}">
+          <text class="side-key">校准/语音</text>
+          <text class="side-val">单击</text>
+        </view>
+
+        <view class="side-item" ink:if="{{ mode === 'keys' }}">
+          <text class="side-key">前进一步</text>
+          <text class="side-val">前滑</text>
+        </view>
+        <view class="side-item" ink:if="{{ mode === 'keys' }}">
+          <text class="side-key">转向</text>
+          <text class="side-val">后滑</text>
+        </view>
+        <view class="side-item" ink:if="{{ mode === 'keys' }}">
+          <text class="side-key">撤销一步</text>
+          <text class="side-val">单击</text>
+        </view>
+        <view class="side-item" ink:if="{{ mode === 'keys' }}">
+          <text class="side-key">重开游戏</text>
+          <text class="side-val">说重新游戏</text>
+        </view>
+
+        <view class="side-divider"></view>
+
+        <view class="side-item">
+          <text class="side-key">头部</text>
+          <text class="side-val side-state">{{ mode === 'head' ? (headReady ? '可移动' : '等待校准') : '按键模式' }}</text>
+        </view>
+        <view class="side-item">
+          <text class="side-key">语音</text>
+          <text class="side-val side-state">{{ voiceStatus }}</text>
+        </view>
+        <text class="side-heard" ink:if="{{ voiceText }}">听到:{{ voiceText }}</text>
+      </view>
+
+      <view class="board-zone">
       <view class="board" style="width: {{ boardW }}px; height: {{ boardH }}px;">
         <view
           class="cell-wall"
@@ -912,6 +1293,7 @@ export default {
             <view class="player-tick tick-{{ facing }}"></view>
           </view>
         </view>
+        </view>
       </view>
     </view>
 
@@ -930,12 +1312,13 @@ export default {
 
     <view class="overlay" ink:if="{{ introShow }}">
       <view class="panel">
-        <text class="panel-kicker">HEAD-CONTROLLED SOKOBAN</text>
+        <text class="panel-kicker">HEAD + VOICE SOKOBAN</text>
         <text class="panel-title">推箱子</text>
         <text class="panel-line" ink:if="{{ mode === 'head' }}">转头 / 抬头低头 = 上下左右移动推箱</text>
         <text class="panel-line" ink:if="{{ mode === 'head' }}">走一步 → 停稳约 1 秒自动就绪 → 再走</text>
         <text class="panel-line" ink:if="{{ mode === 'head' }}">单击 重新校准 · 前滑 撤销 · 后滑 重开</text>
         <text class="panel-line" ink:if="{{ mode === 'keys' }}">前滑 前进 · 后滑 转向 · 单击 撤销</text>
+        <text class="panel-line" ink:if="{{ voiceSupported }}">也可直接说「上、下、左、右」移动</text>
         <view class="panel-divider"></view>
         <text class="panel-action">{{ introAction }}</text>
         <text class="panel-hint">{{ introHint }}</text>
@@ -958,7 +1341,7 @@ export default {
         <text class="panel-title">全部通关</text>
         <text class="panel-line">MOVES {{ winMoves }} · PUSHES {{ winPushes }}</text>
         <view class="panel-divider"></view>
-        <text class="panel-action">单击从第一关重新开始</text>
+        <text class="panel-action">单击重新游戏 · 说「重新游戏」</text>
       </view>
     </view>
   </view>
@@ -991,6 +1374,7 @@ export default {
   flex-direction: row;
   justify-content: space-between;
   align-items: center;
+  flex-shrink: 0;
   height: 26px;
 }
 
@@ -1114,6 +1498,75 @@ export default {
   color: var(--g48);
 }
 
+/* ---------- 主区:左侧玩法栏 + 右侧棋盘 ---------- */
+
+.main-row {
+  display: flex;
+  flex-direction: row;
+  flex-grow: 1;
+  gap: 10px;
+  min-height: 0;
+}
+
+.side {
+  display: flex;
+  flex-direction: column;
+  flex-shrink: 0;
+  width: 118px;
+  gap: 3px;
+  padding: 7px 8px;
+  border: 1px solid var(--g24);
+  border-radius: 6px;
+  box-sizing: border-box;
+}
+
+.side-title {
+  font-family: sans-serif;
+  font-size: 10px;
+  line-height: 13px;
+  font-weight: 500;
+  color: var(--g48);
+}
+
+.side-item {
+  display: flex;
+  flex-direction: row;
+  justify-content: space-between;
+  align-items: center;
+  gap: 6px;
+}
+
+.side-key {
+  font-family: sans-serif;
+  font-size: 10px;
+  line-height: 13px;
+  color: var(--g48);
+}
+
+.side-val {
+  font-family: sans-serif;
+  font-size: 10px;
+  line-height: 13px;
+  color: var(--g72);
+}
+
+.side-state {
+  color: var(--g100);
+}
+
+.side-divider {
+  height: 1px;
+  margin: 4px 0 2px;
+  background-color: var(--g24);
+}
+
+.side-heard {
+  font-family: sans-serif;
+  font-size: 10px;
+  line-height: 13px;
+  color: var(--g48);
+}
+
 /* ---------- 棋盘 ---------- */
 
 .board-zone {
@@ -1121,6 +1574,7 @@ export default {
   flex-grow: 1;
   justify-content: center;
   align-items: center;
+  min-width: 0;
 }
 
 .board {
@@ -1254,6 +1708,7 @@ export default {
   flex-direction: row;
   justify-content: center;
   align-items: center;
+  flex-shrink: 0;
   gap: 8px;
   height: 18px;
 }
