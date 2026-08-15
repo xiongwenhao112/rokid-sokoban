@@ -54,8 +54,8 @@ function sfxCandidates(name) {
   const file = name + '.wav';
   return PATH_PREFIXES.map((prefix) => prefix + file);
 }
-const AMBIENT_VOLUME = 0.18;   // 氛围垫音:很轻,不盖过环境与提示音
-const SFX_VOLUME = 0.75;
+const AMBIENT_VOLUME = 0.3;    // 氛围垫音:轻,但要能听见
+const SFX_VOLUME = 1;          // 眼镜扬声器小、离耳远,音效走满量程
 const AMBIENT_STORE_KEY = 'sokoban.ambient'; // 氛围音开关偏好
 
 // 构造器:优先模块导出,回退到全局注册
@@ -1239,7 +1239,10 @@ export default {
     if (mode === 'head') {
       if (code === 'Enter') {
         event.preventDefault();
-        // 按键回调是宿主认可的交互调用点,借这一下解除熔断并开启语音
+        // 按键反馈音。按键回调是宿主认可的交互调用点:若这一声能听见、
+        // 而走步音听不见,说明播放受交互门限制,而非音频加载问题。
+        this.playSfx('move');
+        // 借这一下解除熔断并开启语音
         this.startVoiceRecognition(true);
         this.beginCalibration(CALIB_SECONDS_RECENTER);
       } else if (code === 'ArrowUp') {

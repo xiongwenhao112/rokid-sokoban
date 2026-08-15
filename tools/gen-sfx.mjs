@@ -60,65 +60,102 @@ function make(durSec) {
   return new Float64Array(Math.ceil(durSec * RATE));
 }
 
-// move: 短促轻点
+// 峰值归一化到 target,保证在小扬声器上有足够响度
+function normalize(samples, target) {
+  let peak = 0;
+  for (let i = 0; i < samples.length; i += 1) {
+    const a = Math.abs(samples[i]);
+    if (a > peak) {
+      peak = a;
+    }
+  }
+  if (peak < 1e-6) {
+    return;
+  }
+  const gain = target / peak;
+  for (let i = 0; i < samples.length; i += 1) {
+    samples[i] *= gain;
+  }
+}
+
+// 说明:眼镜扬声器小、佩戴时离耳有距离,且常在户外环境。
+// 因此音效统一按"够响、够长、频率落在人耳最敏感的 1–3kHz"来设计,
+// 并叠加谐波增加穿透力;最后整体做峰值归一化,尽量贴近满量程。
+
+// move: 走一步,清脆点击
 {
-  const s = make(0.07);
-  addTone(s, 0, 0.06, [950, 900], 0.42, 55);
+  const s = make(0.16);
+  addTone(s, 0, 0.14, [1400, 1150], 0.85, 26);
+  addTone(s, 0, 0.10, [2800, 2300], 0.35, 34); // 二次谐波,提高穿透力
+  normalize(s, 0.92);
   writeFileSync(outDir + 'move.wav', wavBuffer(s));
 }
 
-// push: 低沉一顿
+// push: 推箱,厚实一顿
 {
-  const s = make(0.12);
-  addTone(s, 0, 0.11, [240, 170], 0.55, 28);
+  const s = make(0.24);
+  addTone(s, 0, 0.22, [420, 260], 0.9, 14);
+  addTone(s, 0, 0.16, [840, 520], 0.45, 18);
+  addTone(s, 0, 0.09, 1300, 0.25, 30);
+  normalize(s, 0.95);
   writeFileSync(outDir + 'push.wav', wavBuffer(s));
 }
 
-// goal: 两音上行叮咚
+// goal: 箱子入位,明亮上行叮咚
 {
-  const s = make(0.22);
-  addTone(s, 0, 0.09, 660, 0.4, 30);
-  addTone(s, 0.08, 0.13, 990, 0.42, 24);
+  const s = make(0.42);
+  addTone(s, 0, 0.18, 1046, 0.8, 12);
+  addTone(s, 0.14, 0.28, 1568, 0.85, 9);
+  addTone(s, 0.14, 0.2, 3136, 0.3, 14);
+  normalize(s, 0.95);
   writeFileSync(outDir + 'goal.wav', wavBuffer(s));
 }
 
-// win: 四音上行小琶音
+// win: 过关,四音上行琶音
 {
-  const s = make(0.5);
-  addTone(s, 0.0, 0.1, 523, 0.36, 18);
-  addTone(s, 0.1, 0.1, 659, 0.36, 18);
-  addTone(s, 0.2, 0.1, 784, 0.36, 18);
-  addTone(s, 0.3, 0.19, 1046, 0.4, 14);
+  const s = make(0.8);
+  addTone(s, 0.0, 0.2, 1046, 0.75, 9);
+  addTone(s, 0.14, 0.2, 1319, 0.75, 9);
+  addTone(s, 0.28, 0.22, 1568, 0.8, 8);
+  addTone(s, 0.42, 0.38, 2093, 0.85, 6);
+  addTone(s, 0.42, 0.3, 3136, 0.3, 9);
+  normalize(s, 0.96);
   writeFileSync(outDir + 'win.wav', wavBuffer(s));
 }
 
-// blocked: 低频短蜂鸣
+// blocked: 撞墙,粗糙低鸣
 {
-  const s = make(0.09);
-  addTone(s, 0, 0.08, 130, 0.3, 35, 'square');
+  const s = make(0.2);
+  addTone(s, 0, 0.18, 220, 0.8, 16, 'square');
+  addTone(s, 0, 0.12, 440, 0.35, 20);
+  normalize(s, 0.9);
   writeFileSync(outDir + 'blocked.wav', wavBuffer(s));
 }
 
-// undo: 轻快下行(撤销)
+// undo: 撤销,下行滑音
 {
-  const s = make(0.12);
-  addTone(s, 0, 0.11, [780, 520], 0.34, 26);
+  const s = make(0.26);
+  addTone(s, 0, 0.24, [1600, 900], 0.8, 12);
+  addTone(s, 0, 0.16, [3200, 1800], 0.3, 16);
+  normalize(s, 0.92);
   writeFileSync(outDir + 'undo.wav', wavBuffer(s));
 }
 
 // calib: 校准完成,柔和上行双音
 {
-  const s = make(0.2);
-  addTone(s, 0, 0.08, 587, 0.3, 26);
-  addTone(s, 0.07, 0.12, 880, 0.32, 20);
+  const s = make(0.4);
+  addTone(s, 0, 0.16, 1175, 0.75, 12);
+  addTone(s, 0.13, 0.26, 1760, 0.8, 9);
+  normalize(s, 0.94);
   writeFileSync(outDir + 'calib.wav', wavBuffer(s));
 }
 
-// deadlock: 低沉双击警告
+// deadlock: 死锁,低沉双击警告
 {
-  const s = make(0.26);
-  addTone(s, 0, 0.09, 196, 0.34, 24);
-  addTone(s, 0.13, 0.11, 165, 0.34, 22);
+  const s = make(0.46);
+  addTone(s, 0, 0.18, 392, 0.8, 12, 'square');
+  addTone(s, 0.22, 0.22, 294, 0.8, 11, 'square');
+  normalize(s, 0.9);
   writeFileSync(outDir + 'deadlock.wav', wavBuffer(s));
 }
 
@@ -142,8 +179,9 @@ function make(durSec) {
     }
     // 两个整周期的缓慢起伏,保持循环点连续
     const swell = 0.72 + 0.28 * Math.sin(2 * Math.PI * 2 * t);
-    s[i] = v * swell * 0.5;
+    s[i] = v * swell;
   }
+  normalize(s, 0.8);
   writeFileSync(outDir + 'ambient.wav', wavBuffer(s));
 }
 
