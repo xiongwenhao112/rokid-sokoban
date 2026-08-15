@@ -123,7 +123,11 @@ const code = match[1]
   .replace(
     /import \{[^}]*\} from 'audio';/,
     'const SoundModule = globalThis.Sound; const AudioPlayerModule = globalThis.__AudioPlayerStub;'
-  );
+  )
+  // Node 无法 import .wav,替换成路径字符串常量(等价于打包器解析后的结果)
+  .replace(/import (\w+) from '(\.\.\/\.\.\/assets\/sfx\/[\w.-]+)';/g, (_m, name, p) => {
+    return 'const ' + name + " = '" + p.replace('../../', '/') + "';";
+  });
 const extractedPath = fileURLToPath(new URL('./_page.extracted.mjs', import.meta.url));
 writeFileSync(extractedPath, code, 'utf8');
 
@@ -195,6 +199,7 @@ const movesBefore = page.data.movesText;
 page.onKeyUp(key('Enter'));
 check('undo after moves', page.data.statusText === '已撤销一步' && page.data.movesText !== movesBefore);
 check('undo sfx played', sfxPlays.some((p) => p.indexOf('undo.wav') >= 0));
+check('audio status reported', page.data.audioStatus === '就绪');
 
 // 氛围音:随进入游戏自动播放,可语音开关并持久化
 check('ambient starts with game', ambientLog.includes('play'));

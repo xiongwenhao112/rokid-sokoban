@@ -1,27 +1,32 @@
 <script type="application/json" def>
 {
-  "navigationBarTitleText": "推箱子",
-  "description": "头控加语音推箱子游戏页面:校准正视方向后可通过左右转头和抬头低头移动,也可直接说上、下、左、右控制小人推箱子。共 10 关,支持镜腿单击重新校准、滑动撤销与重开;姿态传感器不可用时自动切换为按键模式。",
-  "schema": {
-    "data": {
-      "type": "object",
-      "properties": {
-        "level": {
-          "type": "number",
-          "minimum": 1,
-          "maximum": 10,
-          "description": "起始关卡序号,1 到 10,默认从第 1 关开始"
-        }
-      }
-    }
-  }
+  "navigationBarTitleText": "推箱子"
 }
 </script>
+
+<!--
+  沉浸式 AIUI:这里刻意不声明 description / schema.data。
+  一旦声明,页面会被当作对话流里的"页面级 tool",以卡片形态嵌在消息流中,
+  底部保留语音输入条、需要双击才能进入全屏。去掉后由 AGENTS.md 的描述
+  直接调起整个 agent,启动即全屏(与官方斗地主沉浸式示例一致)。
+  起始关卡仍可通过 onLoad(query) 的 level 参数传入。
+-->
+
 
 <script setup>
 import wx from 'wx';
 // 官方示例用模块导入;部分宿主同时挂在全局,下面做兜底
 import { Sound as SoundModule, AudioPlayer as AudioPlayerModule } from 'audio';
+// 音频用 ESM 方式导入静态资源,由打包器解析路径(比手写 '/assets/...' 可靠)
+import moveSfx from '../../assets/sfx/move.wav';
+import pushSfx from '../../assets/sfx/push.wav';
+import goalSfx from '../../assets/sfx/goal.wav';
+import winSfx from '../../assets/sfx/win.wav';
+import blockedSfx from '../../assets/sfx/blocked.wav';
+import undoSfx from '../../assets/sfx/undo.wav';
+import calibSfx from '../../assets/sfx/calib.wav';
+import deadlockSfx from '../../assets/sfx/deadlock.wav';
+import ambientSfx from '../../assets/sfx/ambient.wav';
 import {
   LEVELS,
   parseLevel,
@@ -50,17 +55,18 @@ const CALIB_SECONDS_RECENTER = 2; // 游戏中重新校准倒计时(秒)
 const CALIB_SAMPLE_MAX = 240;     // 校准期间姿态采样上限
 const SIGN_STORE_KEY = 'sokoban.verticalSign'; // 低头校准结果的本地存储键
 const LEVEL_STORE_KEY = 'sokoban.level';       // 进度(当前关卡,1 起)的本地存储键
+// 主用 ESM 导入的资源,失败时回退到项目根绝对路径(需固件 v0.16.0+)
 const SFX_FILES = {
-  move: '/assets/sfx/move.wav',
-  push: '/assets/sfx/push.wav',
-  goal: '/assets/sfx/goal.wav',
-  win: '/assets/sfx/win.wav',
-  blocked: '/assets/sfx/blocked.wav',
-  undo: '/assets/sfx/undo.wav',
-  calib: '/assets/sfx/calib.wav',
-  deadlock: '/assets/sfx/deadlock.wav',
+  move: moveSfx || '/assets/sfx/move.wav',
+  push: pushSfx || '/assets/sfx/push.wav',
+  goal: goalSfx || '/assets/sfx/goal.wav',
+  win: winSfx || '/assets/sfx/win.wav',
+  blocked: blockedSfx || '/assets/sfx/blocked.wav',
+  undo: undoSfx || '/assets/sfx/undo.wav',
+  calib: calibSfx || '/assets/sfx/calib.wav',
+  deadlock: deadlockSfx || '/assets/sfx/deadlock.wav',
 };
-const AMBIENT_FILE = '/assets/sfx/ambient.wav';
+const AMBIENT_FILE = ambientSfx || '/assets/sfx/ambient.wav';
 const AMBIENT_VOLUME = 0.18;   // 氛围垫音:很轻,不盖过环境与提示音
 const SFX_VOLUME = 0.75;
 const AMBIENT_STORE_KEY = 'sokoban.ambient'; // 氛围音开关偏好
@@ -144,6 +150,7 @@ export default {
     headReady: true,        // 就绪点:解锁(可走)时亮
     headYawText: '+00',
     headPitchText: '+00',
+    audioStatus: '检测中',  // 音效状态:就绪 / 部分就绪 / 加载失败 / 不可用
     voiceSupported: false,
     voiceListening: false,
     voiceStatus: '未开启',
@@ -1068,16 +1075,21 @@ export default {
     }
     this.sfx = {};
     if (!SoundCtor) {
+      // 宿主既没导出 audio 模块也没挂全局:音效不可用,界面如实显示
+      this.setData({ audioStatus: '不可用' });
       return;
     }
     const names = Object.keys(SFX_FILES);
+    let ok = 0;
     for (let i = 0; i < names.length; i += 1) {
       try {
         const s = new SoundCtor(SFX_FILES[names[i]]);
         s.volume = SFX_VOLUME;
         this.sfx[names[i]] = s;
+        ok += 1;
       } catch (_error) {}
     }
+    this.setData({ audioStatus: ok === names.length ? '就绪' : ok > 0 ? '部分就绪' : '加载失败' });
   },
 
   // ---------- 氛围垫音(低音量循环,营造仪表舱氛围;可语音开关) ----------
@@ -1323,6 +1335,10 @@ export default {
         <view class="side-item">
           <text class="side-key">语音</text>
           <text class="side-val side-state">{{ voiceStatus }}</text>
+        </view>
+        <view class="side-item">
+          <text class="side-key">音效</text>
+          <text class="side-val side-state">{{ audioStatus }}</text>
         </view>
         <text class="side-heard" ink:if="{{ voiceText }}">听到:{{ voiceText }}</text>
       </view>
