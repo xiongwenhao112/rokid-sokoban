@@ -805,7 +805,7 @@ export default {
         <text class="panel-kicker">HEAD-CONTROLLED SOKOBAN</text>
         <text class="panel-title">推箱子</text>
         <text class="panel-line" ink:if="{{ mode === 'head' }}">转头 / 抬头低头 = 上下左右移动推箱</text>
-        <text class="panel-line" ink:if="{{ mode === 'head' }}">走一步后回正再走;不回正约 1.5 秒自动校准</text>
+        <text class="panel-line" ink:if="{{ mode === 'head' }}">走一步后回正再走;不回正约 0.8 秒自动校准</text>
         <text class="panel-line" ink:if="{{ mode === 'head' }}">单击 重新校准 · 前滑 撤销 · 后滑 重开</text>
         <text class="panel-line" ink:if="{{ mode === 'keys' }}">前滑 前进 · 后滑 转向 · 单击 撤销</text>
         <view class="panel-divider"></view>
