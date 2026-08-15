@@ -1383,7 +1383,7 @@ export default {
           ink:key="k"
           style="width: {{ cell }}px; height: {{ cell }}px; transform: translate({{ item.tx }}px, {{ item.ty }}px);"
         >
-          <view class="target-mark"></view>
+          <view class="target-slot"></view>
         </view>
 
         <view
@@ -1620,11 +1620,14 @@ export default {
   box-sizing: border-box;
 }
 
-.target-mark {
-  width: 30%;
-  height: 30%;
-  border: 1px solid var(--g48);
-  transform: rotate(45deg);
+/* 目标点:虚线圆角"放置槽"。
+   设计规范里虚线正表示"待放置/待填充",与实线的箱子形成语义对照;
+   尺寸用百分比,任何格子大小下都会被入位的箱子完整盖住 */
+.target-slot {
+  width: 58%;
+  height: 58%;
+  border: 1px dashed var(--g48);
+  border-radius: 3px;
 }
 
 .piece {
@@ -1638,9 +1641,10 @@ export default {
   transition: transform 150ms cubic-bezier(0.16, 1, 0.3, 1);
 }
 
-/* 箱体:内缩留白 + 1px 72% 边框 + 12% 填充 */
+/* 箱体:内缩留白 + 1px 72% 边框 + 12% 填充
+   留白用百分比,小格子(最窄关卡 17px)下箱子不会被固定 4px 挤得过小 */
 .box {
-  padding: 4px;
+  padding: 12%;
 }
 
 .box-body {
@@ -1673,7 +1677,7 @@ export default {
 
 /* 小人:2px 全亮圆环(强焦点),环内亮条指示当前朝向 */
 .player {
-  padding: 4px;
+  padding: 12%;
 }
 
 .player-ring {
