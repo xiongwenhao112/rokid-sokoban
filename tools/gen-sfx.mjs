@@ -99,4 +99,52 @@ function make(durSec) {
   writeFileSync(outDir + 'blocked.wav', wavBuffer(s));
 }
 
+// undo: 轻快下行(撤销)
+{
+  const s = make(0.12);
+  addTone(s, 0, 0.11, [780, 520], 0.34, 26);
+  writeFileSync(outDir + 'undo.wav', wavBuffer(s));
+}
+
+// calib: 校准完成,柔和上行双音
+{
+  const s = make(0.2);
+  addTone(s, 0, 0.08, 587, 0.3, 26);
+  addTone(s, 0.07, 0.12, 880, 0.32, 20);
+  writeFileSync(outDir + 'calib.wav', wavBuffer(s));
+}
+
+// deadlock: 低沉双击警告
+{
+  const s = make(0.26);
+  addTone(s, 0, 0.09, 196, 0.34, 24);
+  addTone(s, 0.13, 0.11, 165, 0.34, 22);
+  writeFileSync(outDir + 'deadlock.wav', wavBuffer(s));
+}
+
+// ambient: 8 秒无缝循环氛围垫音(极低音量,营造仪表舱氛围)
+// 用互质周期的低频正弦叠加,首尾相位对齐保证循环无缝
+{
+  const dur = 8;
+  const s = make(dur);
+  const n = s.length;
+  // 基频取整数倍循环次数,保证首尾连续
+  const partials = [
+    { cycles: 440, gain: 0.2 },   // 55Hz
+    { cycles: 660, gain: 0.13 },  // 82.5Hz,纯五度
+    { cycles: 880, gain: 0.07 },  // 110Hz,八度
+  ];
+  for (let i = 0; i < n; i += 1) {
+    const t = i / n;
+    let v = 0;
+    for (const p of partials) {
+      v += Math.sin(2 * Math.PI * p.cycles * t) * p.gain;
+    }
+    // 两个整周期的缓慢起伏,保持循环点连续
+    const swell = 0.72 + 0.28 * Math.sin(2 * Math.PI * 2 * t);
+    s[i] = v * swell * 0.5;
+  }
+  writeFileSync(outDir + 'ambient.wav', wavBuffer(s));
+}
+
 console.log('sfx generated in', outDir);

@@ -72,6 +72,29 @@ globalThis.SpeechRecognition = class {
   }
 };
 
+// AudioPlayer 存根:记录氛围音播放/暂停
+const ambientLog = [];
+globalThis.__AudioPlayerStub = class {
+  constructor() {
+    this.src = '';
+    this.loop = false;
+    this.volume = 1;
+    this.playing = false;
+  }
+  play() {
+    this.playing = true;
+    ambientLog.push('play');
+  }
+  pause() {
+    this.playing = false;
+    ambientLog.push('pause');
+  }
+  stop() {
+    this.playing = false;
+  }
+  destroy() {}
+};
+
 // wx 存根:模拟本地存储,供页面代码使用并供断言检查
 const __store = {};
 globalThis.__wxStub = {
@@ -96,7 +119,11 @@ if (!match) {
 // 'wx' 模块在 Node 中不存在,替换为存根
 const code = match[1]
   .replace(/from '\.\.\/\.\.\/lib\//g, "from '../lib/")
-  .replace("import wx from 'wx';", 'const wx = globalThis.__wxStub;');
+  .replace("import wx from 'wx';", 'const wx = globalThis.__wxStub;')
+  .replace(
+    /import \{[^}]*\} from 'audio';/,
+    'const SoundModule = globalThis.Sound; const AudioPlayerModule = globalThis.__AudioPlayerStub;'
+  );
 const extractedPath = fileURLToPath(new URL('./_page.extracted.mjs', import.meta.url));
 writeFileSync(extractedPath, code, 'utf8');
 
@@ -167,6 +194,14 @@ check('blocked sfx played', sfxPlays.some((p) => p.indexOf('blocked.wav') >= 0))
 const movesBefore = page.data.movesText;
 page.onKeyUp(key('Enter'));
 check('undo after moves', page.data.statusText === '已撤销一步' && page.data.movesText !== movesBefore);
+check('undo sfx played', sfxPlays.some((p) => p.indexOf('undo.wav') >= 0));
+
+// 氛围音:随进入游戏自动播放,可语音开关并持久化
+check('ambient starts with game', ambientLog.includes('play'));
+page.setAmbient(false);
+check('ambient can be muted', page.ambientOn === false && __store['sokoban.ambient'] === 0 && ambientLog.at(-1) === 'pause');
+page.setAmbient(true);
+check('ambient can be resumed', page.ambientOn === true && __store['sokoban.ambient'] === 1 && ambientLog.at(-1) === 'play');
 
 // 语音控制:进关后自动监听,"向上"与镜腿移动走同一条游戏逻辑
 page.onLoad({ level: 1 });

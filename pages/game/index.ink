@@ -20,6 +20,8 @@
 
 <script setup>
 import wx from 'wx';
+// 官方示例用模块导入;部分宿主同时挂在全局,下面做兜底
+import { Sound as SoundModule, AudioPlayer as AudioPlayerModule } from 'audio';
 import {
   LEVELS,
   parseLevel,
@@ -54,7 +56,19 @@ const SFX_FILES = {
   goal: '/assets/sfx/goal.wav',
   win: '/assets/sfx/win.wav',
   blocked: '/assets/sfx/blocked.wav',
+  undo: '/assets/sfx/undo.wav',
+  calib: '/assets/sfx/calib.wav',
+  deadlock: '/assets/sfx/deadlock.wav',
 };
+const AMBIENT_FILE = '/assets/sfx/ambient.wav';
+const AMBIENT_VOLUME = 0.18;   // 氛围垫音:很轻,不盖过环境与提示音
+const SFX_VOLUME = 0.75;
+const AMBIENT_STORE_KEY = 'sokoban.ambient'; // 氛围音开关偏好
+
+// 构造器:优先模块导出,回退到全局注册
+const SoundCtor = SoundModule || (typeof Sound !== 'undefined' ? Sound : null);
+const AudioPlayerCtor =
+  AudioPlayerModule || (typeof AudioPlayer !== 'undefined' ? AudioPlayer : null);
 const PROBE_TRIGGER_DEG = 10;     // 低头校准:视为"低头"的偏角
 const PROBE_FRAMES = 3;           // 低头校准:连续满足帧数
 const PROBE_TIMEOUT_MS = 6000;    // 低头校准:超时后用默认方向
@@ -176,6 +190,7 @@ export default {
     this.pageVisible = true;
     this.hostFocused = true;
     this.initSfx();
+    this.initAmbient();
     const voiceReady = this.setupVoice();
 
     // 读取已学习的上下方向(首次"低头校准"的结果)
@@ -219,8 +234,9 @@ export default {
       voiceDir: '',
       statusText: '',
     });
-    // 零点击进入:棋盘立即可见,校准用顶部横幅倒计时,不再挡一层开始页
+    // 零点击进入:棋盘立即可见,校准用居中倒计时,不再挡一层开始页
     this.beginSession();
+    this.playAmbient();
   },
 
   // 进入一局:头控模式先做开局校准,按键模式直接开玩
@@ -244,12 +260,14 @@ export default {
       this.beginSession();
     }
     this.startVoiceRecognition();
+    this.playAmbient();
   },
 
   onHide() {
     this.pageVisible = false;
     this.stopSensor();
     this.pauseVoiceRecognition();
+    this.pauseAmbient();
     if (this.data.phase === 'calib' || this.data.phase === 'probe') {
       // 校准被打断:回到前台时重新校准,不再退回开始页
       this.cancelCalibration();
@@ -273,6 +291,7 @@ export default {
     this.disposeSensor();
     this.disposeVoice();
     this.disposeSfx();
+    this.disposeAmbient();
   },
 
   // 宿主焦点:失焦暂停头控,回焦后由自动校准重新定零
@@ -574,6 +593,17 @@ export default {
       this.restartLevel();
       return;
     }
+    // 氛围音开关
+    if (/(关闭音乐|关音乐|静音|关掉音乐|关闭背景音)/.test(normalized)) {
+      this.setAmbient(false);
+      this.setData({ voiceText: transcript.slice(-16), voiceDir: 'MUTE', voiceStatus: '已关闭氛围音' });
+      return;
+    }
+    if (/(打开音乐|开音乐|取消静音|恢复音乐|打开背景音)/.test(normalized)) {
+      this.setAmbient(true);
+      this.setData({ voiceText: transcript.slice(-16), voiceDir: 'UNMUTE', voiceStatus: '已开启氛围音' });
+      return;
+    }
     if (/(撤销|后退|回退|悔一步)/.test(normalized) && this.data.phase === 'play') {
       this.setData({ voiceText: transcript.slice(-16), voiceDir: 'UNDO', voiceStatus: '撤销一步' });
       this.undoMove();
@@ -733,6 +763,7 @@ export default {
       return;
     }
     this.enterPlay();
+    this.playSfx('calib');
     this.showGuide('done', '校准完成', '');
   },
 
@@ -875,6 +906,11 @@ export default {
   refreshPieces(extra) {
     const cell = this.data.cell;
     const game = this.game;
+    const deadlock = hasDeadlockedBox(game);
+    // 死锁刚出现时提示一声(持续死锁不重复响)
+    if (deadlock && !this.data.deadlock) {
+      this.playSfx('deadlock');
+    }
     this.setData(
       Object.assign(
         {
@@ -882,7 +918,7 @@ export default {
           playerView: this.buildPlayerView(cell),
           movesText: pad3(game.moves),
           pushesText: pad3(game.pushes),
-          deadlock: hasDeadlockedBox(game),
+          deadlock,
         },
         extra || {}
       )
@@ -974,6 +1010,7 @@ export default {
       return;
     }
     restore(this.game, this.undoStack.pop());
+    this.playSfx('undo');
     this.refreshPieces({ statusText: '已撤销一步' });
   },
 
@@ -1030,17 +1067,83 @@ export default {
       return;
     }
     this.sfx = {};
-    if (typeof Sound === 'undefined') {
+    if (!SoundCtor) {
       return;
     }
     const names = Object.keys(SFX_FILES);
     for (let i = 0; i < names.length; i += 1) {
       try {
-        const s = new Sound(SFX_FILES[names[i]]);
-        s.volume = 0.6;
+        const s = new SoundCtor(SFX_FILES[names[i]]);
+        s.volume = SFX_VOLUME;
         this.sfx[names[i]] = s;
       } catch (_error) {}
     }
+  },
+
+  // ---------- 氛围垫音(低音量循环,营造仪表舱氛围;可语音开关) ----------
+
+  initAmbient() {
+    let on = true;
+    try {
+      const saved = wx.getStorageSync(AMBIENT_STORE_KEY);
+      if (saved === 0 || saved === false) {
+        on = false;
+      }
+    } catch (_error) {}
+    this.ambientOn = on;
+    if (!AudioPlayerCtor) {
+      return;
+    }
+    try {
+      const player = new AudioPlayerCtor();
+      player.src = AMBIENT_FILE;
+      player.loop = true;
+      player.volume = AMBIENT_VOLUME;
+      this.ambient = player;
+    } catch (_error) {
+      this.ambient = null;
+    }
+  },
+
+  playAmbient() {
+    if (!this.ambient || !this.ambientOn) {
+      return;
+    }
+    try {
+      this.ambient.play();
+    } catch (_error) {}
+  },
+
+  pauseAmbient() {
+    if (!this.ambient) {
+      return;
+    }
+    try {
+      this.ambient.pause();
+    } catch (_error) {}
+  },
+
+  setAmbient(on) {
+    this.ambientOn = !!on;
+    try {
+      wx.setStorageSync(AMBIENT_STORE_KEY, this.ambientOn ? 1 : 0);
+    } catch (_error) {}
+    if (this.ambientOn) {
+      this.playAmbient();
+    } else {
+      this.pauseAmbient();
+    }
+  },
+
+  disposeAmbient() {
+    if (!this.ambient) {
+      return;
+    }
+    try {
+      this.ambient.stop();
+      this.ambient.destroy();
+    } catch (_error) {}
+    this.ambient = null;
   },
 
   playSfx(name) {
