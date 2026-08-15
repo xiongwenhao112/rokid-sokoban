@@ -262,14 +262,17 @@ page.lastPose = FAKE_POSE; // 模拟已收到姿态数据
 page.beginSession();       // 等价于 head 模式下 onLoad 的自动开局
 
 check('head session enters calib without click', page.data.phase === 'calib');
-check('countdown shows on top banner', page.data.guideShow === true && page.data.guideText.indexOf('校准中 3') === 0);
+check(
+  'countdown shows big centered number',
+  page.data.guideShow === true && page.data.guideBig === true && page.data.guideText === '3' && page.data.guideSub.indexOf('请目视前方') === 0
+);
 
 e = key('Enter'); // 倒计时期间单击被忽略
 page.onKeyUp(e);
 check('click ignored during calib', page.data.phase === 'calib' && e.prevented);
 
 await sleep(1150);
-check('countdown ticks to 2', page.data.guideText.indexOf('校准中 2') === 0);
+check('countdown ticks to 2', page.data.guideText === '2' && page.data.guideBig === true);
 
 await sleep(2200); // 累计约 3.3s:首次使用,进入低头校准
 check('calib finishes into probe', page.data.phase === 'probe');
@@ -288,10 +291,8 @@ check('probe done hint', page.data.statusText.indexOf('方向校准完成') === 
 e = key('Enter');
 page.onKeyUp(e);
 check(
-  'recenter uses banner countdown',
-  page.data.phase === 'calib' &&
-    page.data.guideShow === true &&
-    page.data.guideText.indexOf('校准中 2') === 0
+  'recenter uses centered countdown',
+  page.data.phase === 'calib' && page.data.guideShow === true && page.data.guideText === '2' && page.data.guideBig === true
 );
 
 // 校准中切后台 => 回到开始页(介绍面板重新显示)
@@ -313,7 +314,7 @@ check('stored sign skips probe', page.data.phase === 'play');
 page.nextLevel();
 check(
   'head next level enters calib',
-  page.data.phase === 'calib' && page.data.guideText.indexOf('校准中 3') === 0
+  page.data.phase === 'calib' && page.data.guideText === '3' && page.data.guideBig === true
 );
 await sleep(3400);
 check('level-start calib finishes into play', page.data.phase === 'play');

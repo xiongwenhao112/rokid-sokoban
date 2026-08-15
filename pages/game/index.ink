@@ -135,10 +135,11 @@ export default {
     voiceStatus: '未开启',
     voiceText: '',
     voiceDir: '',
-    guideShow: false,       // 顶部回正引导横幅是否可见(JS 计算,模板零逻辑)
-    guideDone: false,       // done 态(已回正/已自动校准,短暂显示)
-    guideText: '',
-    guideTri: '',           // 回正指示方向:left/right/up/down
+    guideShow: false,       // 居中提示是否可见(JS 计算,模板零逻辑)
+    guideDone: false,       // done 态(校准完成等,短暂显示)
+    guideBig: false,        // 大号模式:校准倒计时的大数字
+    guideText: '',          // 主文本(大号模式下是倒计时数字)
+    guideSub: '',           // 副文本(如"请目视前方")
     winMoves: '000',
     winPushes: '000',
   },
@@ -651,26 +652,37 @@ export default {
 
   // 顶部提示横幅:need = 常显(手动校准倒计时);done = 完成确认(0.9 秒后消失)
   // 横幅节点常驻渲染,这里只切换数据;kind 为 '' 表示隐藏
-  showGuide(kind, text, tri) {
+  // 居中提示:kind='need' 常显 / 'done' 显示 0.9 秒 / '' 隐藏
+  // big=true 用大号字(校准倒计时的数字),sub 是下方小字说明
+  showGuide(kind, text, sub, big) {
     if (this.guideTimer) {
       clearTimeout(this.guideTimer);
       this.guideTimer = null;
     }
     const show = kind !== '';
     const done = kind === 'done';
+    const subText = sub || '';
+    const isBig = !!big;
     if (
       this.data.guideShow !== show ||
       this.data.guideDone !== done ||
       this.data.guideText !== text ||
-      this.data.guideTri !== tri
+      this.data.guideSub !== subText ||
+      this.data.guideBig !== isBig
     ) {
-      this.setData({ guideShow: show, guideDone: done, guideText: text, guideTri: tri });
+      this.setData({
+        guideShow: show,
+        guideDone: done,
+        guideText: text,
+        guideSub: subText,
+        guideBig: isBig,
+      });
     }
     if (done) {
       this.guideTimer = setTimeout(() => {
         this.guideTimer = null;
         if (this.data.guideDone) {
-          this.setData({ guideShow: false, guideDone: false, guideText: '', guideTri: '' });
+          this.setData({ guideShow: false, guideDone: false, guideText: '', guideSub: '', guideBig: false });
         }
       }, 900);
     }
@@ -686,11 +698,11 @@ export default {
     this.calibSamples = [];
     this.calibRemaining = seconds;
     this.setData({ phase: 'calib', headDir: '' });
-    this.showGuide('need', '校准中 ' + seconds + ' · 请目视前方', '');
+    this.showGuide('need', String(seconds), '请目视前方,保持不动', true);
     this.calibTimer = setInterval(() => {
       this.calibRemaining -= 1;
       if (this.calibRemaining >= 1) {
-        this.showGuide('need', '校准中 ' + this.calibRemaining + ' · 请目视前方', '');
+        this.showGuide('need', String(this.calibRemaining), '请目视前方,保持不动', true);
       } else {
         this.finishCalibration();
       }
@@ -734,7 +746,7 @@ export default {
       phase: 'probe',
       statusText: '首次使用:确认上下方向,只做一次',
     });
-    this.showGuide('need', '请低头看向地面', '');
+    this.showGuide('need', '请低头看向地面', '确认上下方向,只需一次');
     this.probeTimer = setTimeout(() => {
       this.probeTimer = null;
       if (this.data.phase !== 'probe') {
@@ -783,11 +795,8 @@ export default {
     this.voiceWanted = !!this.voice;
     this.setData({
       phase: 'play',
-      statusText:
-        message ||
-        (this.data.mode === 'head'
-          ? '转头/抬头低头移动 · 单击重新校准 · 前滑撤销 · 后滑重开'
-          : '按键模式:前滑前进 · 后滑转向 · 单击撤销'),
+      // 底部只显示临时反馈(撤销/重置/BLOCKED 等),玩法说明常驻左栏,不重复
+      statusText: message || '',
     });
     this.startVoiceRecognition();
   },
@@ -1144,23 +1153,11 @@ export default {
   <view class="stage">
     <view class="hud">
       <view class="hud-left">
-        <text class="hud-title">SOKOBAN</text>
-        <text class="hud-level">{{ levelNo }}/{{ levelTotal }} {{ levelName }}</text>
+        <text class="hud-level">第 {{ levelNo }} 关 / {{ levelTotal }}</text>
       </view>
       <view class="hud-right">
-        <text class="hud-metric">MOV {{ movesText }}</text>
-        <text class="hud-metric">PSH {{ pushesText }}</text>
+        <text class="hud-metric">步数 {{ movesText }}</text>
         <view class="ready-dot {{ headReady ? 'ready-on' : '' }}" ink:if="{{ mode === 'head' }}"></view>
-        <view class="mode-chip">
-          <text class="mode-chip-text">{{ mode === 'head' ? 'HEAD' : 'KEYS' }}</text>
-        </view>
-        <view class="head-meter" ink:if="{{ mode === 'head' }}">
-          <view class="meter-tick meter-up {{ headDir === 'UP' ? 'meter-on' : '' }}"></view>
-          <view class="meter-tick meter-down {{ headDir === 'DOWN' ? 'meter-on' : '' }}"></view>
-          <view class="meter-tick meter-left {{ headDir === 'LEFT' ? 'meter-on' : '' }}"></view>
-          <view class="meter-tick meter-right {{ headDir === 'RIGHT' ? 'meter-on' : '' }}"></view>
-          <view class="meter-core"></view>
-        </view>
       </view>
     </view>
 
@@ -1276,8 +1273,9 @@ export default {
     </view>
 
     <view class="guide-wrap">
-      <view class="guide-banner {{ guideShow ? 'guide-on' : '' }} {{ guideDone ? 'guide-banner-done' : '' }}">
-        <text class="guide-text">{{ guideText }}</text>
+      <view class="guide-box {{ guideShow ? 'guide-on' : '' }} {{ guideDone ? 'guide-box-done' : '' }}">
+        <text class="guide-main {{ guideBig ? 'guide-main-big' : '' }}">{{ guideText }}</text>
+        <text class="guide-sub" ink:if="{{ guideSub }}">{{ guideSub }}</text>
       </view>
     </view>
 
@@ -1341,17 +1339,11 @@ export default {
   gap: 8px;
 }
 
-.hud-title {
+.hud-level {
   font-family: sans-serif;
   font-size: 11px;
   font-weight: 500;
   color: var(--g72);
-}
-
-.hud-level {
-  font-family: monospace;
-  font-size: 11px;
-  color: var(--g48);
 }
 
 .hud-right {
@@ -1377,81 +1369,6 @@ export default {
 
 .ready-on {
   background-color: var(--g100);
-}
-
-.mode-chip {
-  display: flex;
-  align-items: center;
-  padding: 1px 6px;
-  border: 1px solid var(--g24);
-  border-radius: 4px;
-}
-
-.mode-chip-text {
-  font-family: sans-serif;
-  font-size: 10px;
-  font-weight: 500;
-  color: var(--g48);
-}
-
-.head-meter {
-  position: relative;
-  width: 22px;
-  height: 22px;
-  border: 1px solid var(--g24);
-  border-radius: 4px;
-}
-
-.meter-core {
-  position: absolute;
-  left: 9px;
-  top: 9px;
-  width: 2px;
-  height: 2px;
-  background-color: var(--g48);
-}
-
-.meter-tick {
-  position: absolute;
-  background-color: var(--g24);
-}
-
-.meter-up {
-  left: 9px;
-  top: 2px;
-  width: 2px;
-  height: 5px;
-}
-
-.meter-down {
-  left: 9px;
-  top: 13px;
-  width: 2px;
-  height: 5px;
-}
-
-.meter-left {
-  left: 2px;
-  top: 9px;
-  width: 5px;
-  height: 2px;
-}
-
-.meter-right {
-  left: 13px;
-  top: 9px;
-  width: 5px;
-  height: 2px;
-}
-
-.meter-on {
-  background-color: var(--g100);
-}
-
-.hud-delta {
-  font-family: monospace;
-  font-size: 10px;
-  color: var(--g48);
 }
 
 /* ---------- 主区:左侧玩法栏 + 右侧棋盘 ---------- */
@@ -1670,24 +1587,28 @@ export default {
 }
 
 /* 顶部提示横幅(自动校准完成 / 手动校准倒计时) */
+/* 居中提示:校准倒计时用大数字,其余为短句 */
 .guide-wrap {
   position: absolute;
   left: 0;
-  top: 38px;
+  top: 0;
   width: 480px;
+  height: 352px;
   display: flex;
   justify-content: center;
+  align-items: center;
 }
 
-.guide-banner {
+.guide-box {
   display: flex;
-  flex-direction: row;
+  flex-direction: column;
   align-items: center;
-  gap: 8px;
-  padding: 5px 14px;
-  background-color: rgba(0, 0, 0, 0.88);
+  gap: 4px;
+  min-width: 150px;
+  padding: 14px 26px;
+  background-color: rgba(0, 0, 0, 0.9);
   border: 1px solid var(--g72);
-  border-radius: 4px;
+  border-radius: 6px;
   opacity: 0;
   transition: opacity 150ms;
 }
@@ -1696,16 +1617,33 @@ export default {
   opacity: 1;
 }
 
-.guide-banner-done {
+.guide-box-done {
   border-color: var(--g100);
   background-color: var(--g12);
 }
 
-.guide-text {
+.guide-main-big {
+  font-family: monospace;
+  font-size: 46px;
+  line-height: 52px;
+  font-weight: 500;
+}
+
+.guide-sub {
   font-family: sans-serif;
-  font-size: 15px;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--g72);
+  text-align: center;
+}
+
+.guide-main {
+  font-family: sans-serif;
+  font-size: 16px;
+  line-height: 20px;
   font-weight: 500;
   color: var(--g100);
+  text-align: center;
 }
 
 .deadlock-chip {
@@ -1768,14 +1706,6 @@ export default {
   font-size: 22px;
   font-weight: 500;
   color: var(--g100);
-}
-
-.panel-hint {
-  font-family: sans-serif;
-  font-size: 10px;
-  line-height: 14px;
-  color: var(--g48);
-  text-align: center;
 }
 
 .panel-line {
