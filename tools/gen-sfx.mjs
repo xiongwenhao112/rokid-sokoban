@@ -159,26 +159,43 @@ function normalize(samples, target) {
   writeFileSync(outDir + 'deadlock.wav', wavBuffer(s));
 }
 
-// ambient: 8 秒无缝循环氛围垫音(极低音量,营造仪表舱氛围)
-// 用互质周期的低频正弦叠加,首尾相位对齐保证循环无缝
+// ambient: 16 秒无缝循环背景音乐
+// 低频 pad 打底 + 四音缓慢和声进行(A 小调气质,契合单绿仪表风)。
+// 所有频率都用"整周期数 / 总时长"表示,保证首尾相位对齐、循环处无爆音。
 {
-  const dur = 8;
+  const dur = 16;
   const s = make(dur);
   const n = s.length;
-  // 基频取整数倍循环次数,保证首尾连续
-  const partials = [
-    { cycles: 440, gain: 0.2 },   // 55Hz
-    { cycles: 660, gain: 0.13 },  // 82.5Hz,纯五度
-    { cycles: 880, gain: 0.07 },  // 110Hz,八度
+
+  // 低频垫音:A1 + 纯五度 + 八度
+  const pad = [
+    { cycles: 880, gain: 0.22 },   // 55Hz
+    { cycles: 1320, gain: 0.14 },  // 82.5Hz
+    { cycles: 1760, gain: 0.08 },  // 110Hz
   ];
+
+  // 和声层:每 4 秒换一个音,一轮 16 秒。取 A3-C4-E4-C4(整周期数)
+  const voice = [3520, 4224, 5280, 4224]; // 220 / 264 / 330 / 264 Hz
+  const segs = voice.length;
+
   for (let i = 0; i < n; i += 1) {
     const t = i / n;
     let v = 0;
-    for (const p of partials) {
+    for (const p of pad) {
       v += Math.sin(2 * Math.PI * p.cycles * t) * p.gain;
     }
-    // 两个整周期的缓慢起伏,保持循环点连续
-    const swell = 0.72 + 0.28 * Math.sin(2 * Math.PI * 2 * t);
+
+    // 当前处于第几段,以及段内进度(用于淡入淡出,避免换音处出现咔哒)
+    const pos = t * segs;
+    const seg = Math.min(segs - 1, Math.floor(pos));
+    const frac = pos - seg;
+    const fade = Math.sin(Math.PI * frac); // 段首尾为 0,中间最强
+    v += Math.sin(2 * Math.PI * voice[seg] * t) * 0.1 * fade;
+    // 上方八度泛音,更弱,增加空间感
+    v += Math.sin(2 * Math.PI * voice[seg] * 2 * t) * 0.035 * fade;
+
+    // 整周期的缓慢呼吸
+    const swell = 0.75 + 0.25 * Math.sin(2 * Math.PI * 2 * t);
     s[i] = v * swell;
   }
   normalize(s, 0.8);

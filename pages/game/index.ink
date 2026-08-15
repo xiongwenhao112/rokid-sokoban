@@ -48,6 +48,20 @@ const LEVEL_STORE_KEY = 'sokoban.level';       // 进度(当前关卡,1 起)的�
 // 音频路径:官方 Sound 示例用的是相对页面文件的路径(首选),
 // 其次才是项目根绝对路径(需固件 v0.16.0+)。逐个尝试,哪个能构造成功用哪个。
 const SFX_NAMES = ['move', 'push', 'goal', 'win', 'blocked', 'undo', 'calib', 'deadlock'];
+
+// 音效开关:眼镜是佩戴设备,声音要克制。默认只保留"信息量大且不频繁"的几个,
+// 每步都会响的走步/推箱音默认关闭。改这里即可增减,不必动播放逻辑。
+const SFX_ENABLED = {
+  move: false,     // 走一步(每步都响,太吵)
+  push: false,     // 推箱子(同上)
+  goal: true,      // 箱子入位:核心正反馈
+  win: true,       // 过关
+  blocked: true,   // 撞墙:告诉用户是墙挡着,不是头控没识别
+  undo: false,     // 撤销
+  calib: false,    // 校准完成(已有居中提示)
+  deadlock: true,  // 死锁警示:此时本关已无解,必须让用户知道
+  key: true,       // 镜腿按键反馈(复用 move 音,兼作交互门诊断)
+};
 const PATH_PREFIXES = ['../../assets/sfx/', '/assets/sfx/', 'assets/sfx/'];
 
 function sfxCandidates(name) {
@@ -1163,7 +1177,11 @@ export default {
   },
 
   playSfx(name) {
-    const s = this.sfx && this.sfx[name];
+    if (SFX_ENABLED[name] === false) {
+      return;
+    }
+    // 'key' 是按键反馈,复用 move 音源
+    const s = this.sfx && this.sfx[name === 'key' ? 'move' : name];
     if (s) {
       try {
         s.play();
@@ -1240,8 +1258,8 @@ export default {
       if (code === 'Enter') {
         event.preventDefault();
         // 按键反馈音。按键回调是宿主认可的交互调用点:若这一声能听见、
-        // 而走步音听不见,说明播放受交互门限制,而非音频加载问题。
-        this.playSfx('move');
+        // 而入位/过关音听不见,说明播放受交互门限制,而非音频加载问题。
+        this.playSfx('key');
         // 借这一下解除熔断并开启语音
         this.startVoiceRecognition(true);
         this.beginCalibration(CALIB_SECONDS_RECENTER);

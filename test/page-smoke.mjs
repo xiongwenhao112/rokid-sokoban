@@ -202,7 +202,19 @@ check('blocked sfx played', sfxPlays.some((p) => p.indexOf('blocked.wav') >= 0))
 const movesBefore = page.data.movesText;
 page.onKeyUp(key('Enter'));
 check('undo after moves', page.data.statusText === '已撤销一步' && page.data.movesText !== movesBefore);
-check('undo sfx played', sfxPlays.some((p) => p.indexOf('undo.wav') >= 0));
+// 音效开关:每步都会响的走步/推箱/撤销音默认关闭,按键反馈与关键事件保留
+{
+  const before = sfxPlays.length;
+  page.playSfx('move');
+  page.playSfx('push');
+  page.playSfx('undo');
+  check('frequent sfx muted by default', sfxPlays.length === before);
+  page.playSfx('key');
+  check('key feedback sfx enabled', sfxPlays.length === before + 1);
+  page.playSfx('goal');
+  page.playSfx('deadlock');
+  check('event sfx enabled', sfxPlays.length === before + 3);
+}
 check('audio status reported', page.data.audioStatus === '就绪');
 check('sfx uses official relative path first', page.sfxPrefix === '../../assets/sfx/');
 
