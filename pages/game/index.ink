@@ -1536,6 +1536,10 @@ export default {
           <text class="side-val">后滑</text>
         </view>
         <view class="side-item" ink:if="{{ mode === 'head' }}">
+          <text class="side-key">选择关卡</text>
+          <text class="side-val">说选关</text>
+        </view>
+        <view class="side-item" ink:if="{{ mode === 'head' }}">
           <text class="side-key">重开游戏</text>
           <text class="side-val">说重新游戏</text>
         </view>
@@ -1559,6 +1563,10 @@ export default {
         <view class="side-item" ink:if="{{ mode === 'keys' }}">
           <text class="side-key">撤销一步</text>
           <text class="side-val">单击</text>
+        </view>
+        <view class="side-item" ink:if="{{ mode === 'keys' }}">
+          <text class="side-key">选择关卡</text>
+          <text class="side-val">说选关</text>
         </view>
         <view class="side-item" ink:if="{{ mode === 'keys' }}">
           <text class="side-key">重开游戏</text>
