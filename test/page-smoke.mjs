@@ -20,6 +20,19 @@ function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
 }
 
+// Sound 存根:记录音效播放
+const sfxPlays = [];
+globalThis.Sound = class {
+  constructor(src) {
+    this.src = src;
+    this.volume = 1;
+  }
+  play() {
+    sfxPlays.push(this.src);
+  }
+  destroy() {}
+};
+
 // wx 存根:模拟本地存储,供页面代码使用并供断言检查
 const __store = {};
 globalThis.__wxStub = {
@@ -98,6 +111,8 @@ e = key('Enter');
 page.onKeyUp(e);
 check('next level starts', page.data.phase === 'play' && page.data.levelNo === '02');
 check('moves reset', page.data.movesText === '000');
+check('progress saved on level change', __store['sokoban.level'] === 2);
+check('win sfx played', sfxPlays.some((p) => p.indexOf('win.wav') >= 0));
 
 // 空撤销
 e = key('Enter'); // keys 模式下单击 = 撤销
@@ -112,17 +127,20 @@ while (page.data.statusText !== 'BLOCKED' && guard < 10) {
   guard += 1;
 }
 check('wall reports BLOCKED', page.data.statusText === 'BLOCKED', 'guard=' + guard);
+check('blocked sfx played', sfxPlays.some((p) => p.indexOf('blocked.wav') >= 0));
 
 // 撤销恢复
 const movesBefore = page.data.movesText;
 page.onKeyUp(key('Enter'));
 check('undo after moves', page.data.statusText === '已撤销一步' && page.data.movesText !== movesBefore);
 
-// 指定关卡启动
+// 指定关卡启动 + 进度续玩
 page.onLoad({ level: 3 });
 check('query level start', page.data.levelNo === '03' && page.data.levelName === 'CORRIDOR');
+page.onLoad({});
+check('resume from saved progress', page.data.levelNo === '03');
 page.onLoad({ level: 99 });
-check('bad query level falls back', page.data.levelNo === '01');
+check('bad query falls back to progress', page.data.levelNo === '03');
 
 // ---- 头控模式:校准倒计时 + 首次低头校准(手动切 head 模式,注入姿态基线) ----
 page.onLoad({});
@@ -180,6 +198,20 @@ page.lastPose = FAKE_POSE;
 page.onKeyUp(key('Enter'));
 await sleep(3400);
 check('stored sign skips probe', page.data.phase === 'play');
+
+// ---- 宿主焦点:失焦暂停头控 ----
+page.onHostBlur();
+check('host blur locks head input', page.hostFocused === false && page.data.headReady === false);
+page.onHostFocus();
+check('host focus restores', page.hostFocused === true);
+
+page.onLoad({});
+page.data.mode = 'head';
+page.lastPose = FAKE_POSE;
+page.onKeyUp(key('Enter'));
+page.onHostBlur();
+check('host blur during calib returns to ready', page.data.phase === 'ready' && page.data.introShow === true);
+page.onHostFocus();
 
 // ---- 开始页后滑:重置方向校准 ----
 page.onLoad({});

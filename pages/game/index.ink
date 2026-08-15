@@ -47,6 +47,14 @@ const CALIB_SECONDS_START = 3;    // 开局校准倒计时(秒)
 const CALIB_SECONDS_RECENTER = 2; // 游戏中重新校准倒计时(秒)
 const CALIB_SAMPLE_MAX = 240;     // 校准期间姿态采样上限
 const SIGN_STORE_KEY = 'sokoban.verticalSign'; // 低头校准结果的本地存储键
+const LEVEL_STORE_KEY = 'sokoban.level';       // 进度(当前关卡,1 起)的本地存储键
+const SFX_FILES = {
+  move: '/assets/sfx/move.wav',
+  push: '/assets/sfx/push.wav',
+  goal: '/assets/sfx/goal.wav',
+  win: '/assets/sfx/win.wav',
+  blocked: '/assets/sfx/blocked.wav',
+};
 const PROBE_TRIGGER_DEG = 10;     // 低头校准:视为"低头"的偏角
 const PROBE_FRAMES = 3;           // 低头校准:连续满足帧数
 const PROBE_TIMEOUT_MS = 6000;    // 低头校准:超时后用默认方向
@@ -102,6 +110,7 @@ export default {
     playerView: { tx: 0, ty: 0 },
     facing: 'up',
     headDir: '',
+    headReady: true,        // 就绪点:解锁(可走)时亮
     headYawText: '+00',
     headPitchText: '+00',
     guideShow: false,       // 顶部回正引导横幅是否可见(JS 计算,模板零逻辑)
@@ -125,6 +134,8 @@ export default {
     this.probeHits = 0;
     this.guideTimer = null;
     this.calibInBanner = false;
+    this.hostFocused = true;
+    this.initSfx();
 
     // 读取已学习的上下方向(首次"低头校准"的结果)
     let storedSign = 0;
@@ -138,11 +149,22 @@ export default {
     this.headCtl = createHeadController(storedSign ? { pitchSign: storedSign } : undefined);
 
     let startLevel = 0;
+    let fromQuery = false;
     if (query && query.level) {
       const n = Math.floor(Number(query.level));
       if (Number.isFinite(n) && n >= 1 && n <= LEVELS.length) {
         startLevel = n - 1;
+        fromQuery = true;
       }
+    }
+    if (!fromQuery) {
+      // 续玩:读取上次进行到的关卡
+      try {
+        const saved = Math.floor(Number(wx.getStorageSync(LEVEL_STORE_KEY)));
+        if (Number.isFinite(saved) && saved >= 1 && saved <= LEVELS.length) {
+          startLevel = saved - 1;
+        }
+      } catch (_error) {}
     }
 
     const sensorReady = this.setupSensor();
@@ -196,6 +218,32 @@ export default {
     this.cancelCalibration();
     this.cancelProbe();
     this.disposeSensor();
+    this.disposeSfx();
+  },
+
+  // 宿主焦点:失焦暂停头控,回焦后由自动校准重新定零
+  onHostBlur() {
+    this.hostFocused = false;
+    if (this.data.phase === 'calib' || this.data.phase === 'probe') {
+      this.cancelCalibration();
+      this.cancelProbe();
+      this.showGuide('', '', '');
+      this.calibInBanner = false;
+      this.setData({
+        phase: 'ready',
+        statusText: '',
+        introShow: true,
+        introAction: this.data.mode === 'head' ? '单击镜腿开始' : '单击开始(按键模式)',
+        introHint: '',
+      });
+    } else if (this.data.phase === 'play' && this.data.mode === 'head') {
+      this.headCtl.holdUntilCenter();
+      this.setData({ headReady: false });
+    }
+  },
+
+  onHostFocus() {
+    this.hostFocused = true;
   },
 
   // ---------- 传感器与头控 ----------
@@ -257,6 +305,10 @@ export default {
     }
     this.lastPose = pose;
 
+    if (!this.hostFocused) {
+      return;
+    }
+
     if (this.data.phase === 'calib') {
       if (this.calibSamples.length < CALIB_SAMPLE_MAX) {
         this.calibSamples.push(pose);
@@ -279,7 +331,15 @@ export default {
       this.stepDir(r.dir);
     }
 
-    // 自动校准无感完成,不做任何显示(中央横幅仅用于手动校准倒计时)
+    // 自动校准完成:顶部提示解锁,可继续推
+    if (r.event === 'rescued') {
+      this.showGuide('done', '已重新校准 · 可以推了', '');
+    }
+
+    // 就绪点即时同步:解锁亮 / 锁定灭
+    if (this.data.headReady !== r.armed) {
+      this.setData({ headReady: r.armed });
+    }
 
     if (now - this.lastHudAt >= HUD_MS) {
       this.lastHudAt = now;
@@ -292,7 +352,7 @@ export default {
     }
   },
 
-  // 顶部回正引导:need = 引导回正(常显);done = 完成确认(0.9 秒后消失)
+  // 顶部提示横幅:need = 常显(手动校准倒计时);done = 完成确认(0.9 秒后消失)
   // 横幅节点常驻渲染,这里只切换数据;kind 为 '' 表示隐藏
   showGuide(kind, text, tri) {
     if (this.guideTimer) {
@@ -315,7 +375,7 @@ export default {
         if (this.data.guideDone) {
           this.setData({ guideShow: false, guideDone: false, guideText: '', guideTri: '' });
         }
-      }, 500);
+      }, 900);
     }
   },
 
@@ -468,6 +528,11 @@ export default {
     this.game = game;
     this.undoStack = [];
 
+    // 进度保存:记录当前进行到的关卡
+    try {
+      wx.setStorageSync(LEVEL_STORE_KEY, index + 1);
+    } catch (_error) {}
+
     const cell = Math.min(
       MAX_CELL,
       Math.floor(BOARD_MAX_W / game.width),
@@ -563,6 +628,7 @@ export default {
     const r = tryMove(this.game, delta.dx, delta.dy);
 
     if (!r.moved) {
+      this.playSfx('blocked');
       this.setData({ facing: dir, statusText: 'BLOCKED' });
       return;
     }
@@ -571,6 +637,22 @@ export default {
     if (this.undoStack.length > UNDO_LIMIT) {
       this.undoStack.shift();
     }
+
+    // 音效:胜利 > 箱子入位 > 推箱 > 走步
+    let sfxName = 'move';
+    if (r.win) {
+      sfxName = 'win';
+    } else if (r.pushed) {
+      sfxName = 'push';
+      for (let i = 0; i < this.game.boxes.length; i += 1) {
+        const b = this.game.boxes[i];
+        if (b.id === r.boxId && isTarget(this.game, b.x, b.y)) {
+          sfxName = 'goal';
+          break;
+        }
+      }
+    }
+    this.playSfx(sfxName);
 
     let statusText = '';
     if (r.win) {
@@ -638,6 +720,48 @@ export default {
       facing: KEY_ORDER[n],
       statusText: '朝向 ' + DIR_LABEL[KEY_ORDER[n]] + ' · 前滑前进',
     });
+  },
+
+  // ---------- 音效 ----------
+
+  initSfx() {
+    if (this.sfx) {
+      return;
+    }
+    this.sfx = {};
+    if (typeof Sound === 'undefined') {
+      return;
+    }
+    const names = Object.keys(SFX_FILES);
+    for (let i = 0; i < names.length; i += 1) {
+      try {
+        const s = new Sound(SFX_FILES[names[i]]);
+        s.volume = 0.6;
+        this.sfx[names[i]] = s;
+      } catch (_error) {}
+    }
+  },
+
+  playSfx(name) {
+    const s = this.sfx && this.sfx[name];
+    if (s) {
+      try {
+        s.play();
+      } catch (_error) {}
+    }
+  },
+
+  disposeSfx() {
+    if (!this.sfx) {
+      return;
+    }
+    const names = Object.keys(this.sfx);
+    for (let i = 0; i < names.length; i += 1) {
+      try {
+        this.sfx[names[i]].destroy();
+      } catch (_error) {}
+    }
+    this.sfx = null;
   },
 
   // ---------- 按键 ----------
@@ -730,6 +854,7 @@ export default {
       <view class="hud-right">
         <text class="hud-metric">MOV {{ movesText }}</text>
         <text class="hud-metric">PSH {{ pushesText }}</text>
+        <view class="ready-dot {{ headReady ? 'ready-on' : '' }}" ink:if="{{ mode === 'head' }}"></view>
         <view class="mode-chip">
           <text class="mode-chip-text">{{ mode === 'head' ? 'HEAD' : 'KEYS' }}</text>
         </view>
@@ -802,7 +927,7 @@ export default {
         <text class="panel-kicker">HEAD-CONTROLLED SOKOBAN</text>
         <text class="panel-title">推箱子</text>
         <text class="panel-line" ink:if="{{ mode === 'head' }}">转头 / 抬头低头 = 上下左右移动推箱</text>
-        <text class="panel-line" ink:if="{{ mode === 'head' }}">走一步 → 停稳约 3 秒自动就绪 → 再走</text>
+        <text class="panel-line" ink:if="{{ mode === 'head' }}">走一步 → 停稳约 1.5 秒自动就绪 → 再走</text>
         <text class="panel-line" ink:if="{{ mode === 'head' }}">单击 重新校准 · 前滑 撤销 · 后滑 重开</text>
         <text class="panel-line" ink:if="{{ mode === 'keys' }}">前滑 前进 · 后滑 转向 · 单击 撤销</text>
         <view class="panel-divider"></view>
@@ -894,6 +1019,18 @@ export default {
   font-family: monospace;
   font-size: 11px;
   color: var(--g48);
+}
+
+/* 就绪点:亮 = 可走,灭 = 锁定中 */
+.ready-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 3px;
+  background-color: var(--g24);
+}
+
+.ready-on {
+  background-color: var(--g100);
 }
 
 .mode-chip {
@@ -1115,16 +1252,14 @@ export default {
   height: 18px;
 }
 
-/* 屏幕中央提示横幅(自动校准 / 手动校准倒计时) */
+/* 顶部提示横幅(自动校准完成 / 手动校准倒计时) */
 .guide-wrap {
   position: absolute;
   left: 0;
-  top: 0;
+  top: 38px;
   width: 480px;
-  height: 352px;
   display: flex;
   justify-content: center;
-  align-items: center;
 }
 
 .guide-banner {

@@ -1,5 +1,6 @@
 test/
 docs/
+tools/
 node_modules/
 package.json
 package-lock.json
