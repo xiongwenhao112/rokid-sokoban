@@ -45,6 +45,9 @@ const CALIB_SECONDS_RECENTER = 2; // 游戏中重新校准倒计时(秒)
 const CALIB_SAMPLE_MAX = 240;     // 校准期间姿态采样上限
 const SIGN_STORE_KEY = 'sokoban.verticalSign'; // 低头校准结果的本地存储键
 const LEVEL_STORE_KEY = 'sokoban.level';       // 进度(当前关卡,1 起)的本地存储键
+const UNLOCK_STORE_KEY = 'sokoban.unlocked';   // 已解锁到第几关(1 起,第 1 关始终解锁)
+const BEST_STORE_KEY = 'sokoban.best';         // 每关最佳步数 { "1": {m,p} }
+const SELECT_COLS = 5;                         // 选关页每行 5 个
 // 音频路径:官方 Sound 示例用的是相对页面文件的路径(首选),
 // 其次才是项目根绝对路径(需固件 v0.16.0+)。逐个尝试,哪个能构造成功用哪个。
 const SFX_NAMES = ['move', 'push', 'goal', 'win', 'blocked', 'undo', 'calib', 'deadlock'];
@@ -94,6 +97,28 @@ const DIR_CN = {
   left: '左',
   right: '右',
 };
+
+// 中文数字 → 阿拉伯数字(1–10),用于"玩第三关"这类语音指令
+const CN_NUM = { 一: 1, 二: 2, 两: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9, 十: 10 };
+
+function parseLevelNumber(text) {
+  const t = String(text || '');
+  const digit = t.match(/(\d{1,2})/);
+  if (digit) {
+    const n = Number(digit[1]);
+    return n >= 1 && n <= 99 ? n : null;
+  }
+  // 十一 / 十二 … 以及 一–十
+  const two = t.match(/十([一二三四五六七八九])/);
+  if (two) {
+    return 10 + CN_NUM[two[1]];
+  }
+  const one = t.match(/[一二两三四五六七八九十]/);
+  if (one) {
+    return CN_NUM[one[0]] || null;
+  }
+  return null;
+}
 
 // 语音状态文案(中文,直接显示在控制面板)
 const VOICE_TEXT = {
@@ -165,6 +190,10 @@ export default {
     guideSub: '',           // 副文本(如"请目视前方")
     winMoves: '000',
     winPushes: '000',
+    levelCards: [],         // 选关页卡片
+    selectIndex: 0,         // 选关光标(0 起)
+    selectInfo: '',         // 选中关卡的成绩信息
+    unlockedText: '0/10',   // 已通关进度
   },
 
   onLoad(query) {
@@ -212,6 +241,22 @@ export default {
     } catch (_error) {}
     this.storedSign = storedSign;
     this.headCtl = createHeadController(storedSign ? { pitchSign: storedSign } : undefined);
+
+    // 解锁进度与每关最佳成绩
+    this.unlocked = 1;
+    try {
+      const u = Math.floor(Number(wx.getStorageSync(UNLOCK_STORE_KEY)));
+      if (Number.isFinite(u) && u >= 1 && u <= LEVELS.length) {
+        this.unlocked = u;
+      }
+    } catch (_error) {}
+    this.best = {};
+    try {
+      const b = wx.getStorageSync(BEST_STORE_KEY);
+      if (b && typeof b === 'object') {
+        this.best = b;
+      }
+    } catch (_error) {}
 
     let startLevel = 0;
     let fromQuery = false;
@@ -602,6 +647,34 @@ export default {
       this.restartLevel();
       return;
     }
+    // 选关:打开列表 / 直接玩第几关 / 从选关返回
+    if (/(选关|关卡列表|选择关卡|关卡选择|所有关卡)/.test(normalized)) {
+      this.setData({ voiceText: transcript.slice(-16), voiceDir: 'SELECT', voiceStatus: '打开选关' });
+      this.openSelect();
+      return;
+    }
+    if (/(第.{1,3}关|玩.{0,2}第?.{1,3}关|进入.{0,2}关)/.test(normalized)) {
+      const n = parseLevelNumber(normalized);
+      if (n && n >= 1 && n <= LEVELS.length) {
+        this.setData({ voiceText: transcript.slice(-16), voiceDir: 'LEVEL', voiceStatus: '第 ' + n + ' 关' });
+        if (n > this.unlocked) {
+          this.playSfx('blocked');
+          this.setData({ voiceStatus: '第 ' + n + ' 关未解锁' });
+          if (this.data.phase === 'select') {
+            this.refreshSelectCursor(n - 1);
+          }
+          return;
+        }
+        this.confirmSelect(n - 1);
+        return;
+      }
+    }
+    if (this.data.phase === 'select' && /(返回|取消|退出选关|不选了)/.test(normalized)) {
+      this.setData({ voiceText: transcript.slice(-16), voiceDir: 'BACK', voiceStatus: '返回游戏' });
+      this.beginSession();
+      return;
+    }
+
     // 氛围音开关
     if (/(关闭音乐|关音乐|静音|关掉音乐|关闭背景音)/.test(normalized)) {
       this.setAmbient(false);
@@ -656,14 +729,20 @@ export default {
       return;
     }
 
-    if (this.data.phase !== 'play' || this.data.mode !== 'head') {
+    const inSelect = this.data.phase === 'select';
+    if ((this.data.phase !== 'play' && !inSelect) || this.data.mode !== 'head') {
       return;
     }
 
     const now = Date.now();
     const r = this.headCtl.update(pose, now);
     if (r.step && r.dir) {
-      this.stepDir(r.dir);
+      // 选关页复用同一套单步头控:左右换关,上下换行
+      if (inSelect) {
+        this.moveSelect(r.dir);
+      } else {
+        this.stepDir(r.dir);
+      }
     }
 
     // 顶部状态:锁定等待期常显「等待校准」;校准完成切换为解锁提示
@@ -841,6 +920,117 @@ export default {
     this.startVoiceRecognition();
   },
 
+  // ---------- 选关页 ----------
+
+  // 通关后记录解锁进度与最佳成绩
+  recordClear(index, moves, pushes) {
+    const no = String(index + 1);
+    const prev = this.best[no];
+    if (!prev || moves < prev.m) {
+      this.best[no] = { m: moves, p: pushes };
+      try {
+        wx.setStorageSync(BEST_STORE_KEY, this.best);
+      } catch (_error) {}
+    }
+    const nextUnlock = Math.min(LEVELS.length, index + 2);
+    if (nextUnlock > this.unlocked) {
+      this.unlocked = nextUnlock;
+      try {
+        wx.setStorageSync(UNLOCK_STORE_KEY, this.unlocked);
+      } catch (_error) {}
+    }
+  },
+
+  buildLevelCards() {
+    const cards = [];
+    for (let i = 0; i < LEVELS.length; i += 1) {
+      const no = String(i + 1);
+      const record = this.best[no];
+      cards.push({
+        idx: i,
+        num: no,
+        locked: i + 1 > this.unlocked,
+        cleared: !!record,
+        current: i === this.data.levelIndex,
+        best: record ? String(record.m) : '',
+      });
+    }
+    return cards;
+  },
+
+  selectInfoText(index) {
+    const level = LEVELS[index];
+    const record = this.best[String(index + 1)];
+    if (index + 1 > this.unlocked) {
+      return '第 ' + (index + 1) + ' 关未解锁 · 通关上一关即可开启';
+    }
+    if (record) {
+      return '第 ' + (index + 1) + ' 关 · 最佳 ' + record.m + ' 步 ' + record.p + ' 推 · 最优 ' + level.optimal + ' 推';
+    }
+    return '第 ' + (index + 1) + ' 关 · 未通关 · 最优 ' + level.optimal + ' 推';
+  },
+
+  openSelect() {
+    this.cancelCalibration();
+    this.cancelProbe();
+    this.showGuide('', '', '');
+    // 默认光标落在当前关;若当前关未解锁则落在最后解锁的一关
+    const start = Math.min(this.data.levelIndex, this.unlocked - 1);
+    let cleared = 0;
+    for (let i = 0; i < LEVELS.length; i += 1) {
+      if (this.best[String(i + 1)]) {
+        cleared += 1;
+      }
+    }
+    this.setData({
+      phase: 'select',
+      levelCards: this.buildLevelCards(),
+      selectIndex: start,
+      selectInfo: this.selectInfoText(start),
+      unlockedText: cleared + '/' + LEVELS.length,
+      statusText: '',
+    });
+    this.refreshSelectCursor(start);
+  },
+
+  refreshSelectCursor(index) {
+    const cards = this.data.levelCards.map((c) => ({ ...c, focus: c.idx === index }));
+    this.setData({
+      levelCards: cards,
+      selectIndex: index,
+      selectInfo: this.selectInfoText(index),
+    });
+  },
+
+  moveSelect(dir) {
+    if (this.data.phase !== 'select') {
+      return;
+    }
+    const total = LEVELS.length;
+    let i = this.data.selectIndex;
+    if (dir === 'left') {
+      i = (i - 1 + total) % total;
+    } else if (dir === 'right') {
+      i = (i + 1) % total;
+    } else if (dir === 'up' || dir === 'down') {
+      // 两行之间换行
+      i = (i + SELECT_COLS) % total;
+    }
+    this.playSfx('key');
+    this.refreshSelectCursor(i);
+  },
+
+  confirmSelect(index) {
+    const target = typeof index === 'number' ? index : this.data.selectIndex;
+    if (target + 1 > this.unlocked) {
+      this.playSfx('blocked');
+      this.setData({ selectInfo: '第 ' + (target + 1) + ' 关还锁着 · 先通关上一关' });
+      return;
+    }
+    this.loadLevel(target);
+    this.beginSession();
+  },
+
   // ---------- 关卡与渲染 ----------
 
   loadLevel(index) {
@@ -1001,6 +1191,7 @@ export default {
   handleWin() {
     const game = this.game;
     const isLast = this.data.levelIndex + 1 >= LEVELS.length;
+    this.recordClear(this.data.levelIndex, game.moves, game.pushes);
     this.stopVoiceRecognition();
     this.showGuide('', '', '');
     this.setData({
@@ -1235,11 +1426,31 @@ export default {
       return;
     }
 
+    if (phase === 'select') {
+      if (code === 'Enter') {
+        event.preventDefault();
+        this.startVoiceRecognition(true);
+        this.confirmSelect();
+      } else if (code === 'ArrowUp') {
+        event.preventDefault();
+        this.moveSelect('right'); // 前滑:向后翻一关,方便无头控时也能选
+      } else if (code === 'ArrowDown') {
+        event.preventDefault();
+        this.moveSelect('left');
+      }
+      return;
+    }
+
     if (phase === 'win') {
       if (code === 'Enter') {
         event.preventDefault();
         this.armVoice();
         this.nextLevel();
+      } else if (code === 'ArrowDown') {
+        // 结算页后滑进选关(游戏中的按键都已占用,这里是选关的按键入口)
+        event.preventDefault();
+        this.armVoice();
+        this.openSelect();
       }
       return;
     }
@@ -1249,6 +1460,10 @@ export default {
         event.preventDefault();
         this.armVoice();
         this.restartGame();
+      } else if (code === 'ArrowDown') {
+        event.preventDefault();
+        this.armVoice();
+        this.openSelect();
       }
       return;
     }
@@ -1423,6 +1638,34 @@ export default {
       <view class="guide-box {{ guideShow ? 'guide-on' : '' }} {{ guideDone ? 'guide-box-done' : '' }}">
         <text class="guide-main {{ guideBig ? 'guide-main-big' : '' }}">{{ guideText }}</text>
         <text class="guide-sub" ink:if="{{ guideSub }}">{{ guideSub }}</text>
+      </view>
+    </view>
+
+    <view class="overlay" ink:if="{{ phase === 'select' }}">
+      <view class="select-panel">
+        <view class="select-head">
+          <text class="select-title">选择关卡</text>
+          <text class="select-progress">已通关 {{ unlockedText }}</text>
+        </view>
+
+        <view class="level-grid">
+          <view
+            class="level-card {{ item.focus ? 'level-focus' : '' }} {{ item.locked ? 'level-locked' : '' }} {{ item.cleared ? 'level-cleared' : '' }}"
+            ink:for="{{ levelCards }}"
+            ink:key="num"
+          >
+            <text class="level-num">{{ item.num }}</text>
+            <text class="level-best" ink:if="{{ item.best }}">{{ item.best }}步</text>
+            <view class="level-lock" ink:if="{{ item.locked }}">
+              <view class="lock-shackle"></view>
+              <view class="lock-body"></view>
+            </view>
+            <view class="level-current" ink:if="{{ item.current }}"></view>
+          </view>
+        </view>
+
+        <text class="select-info">{{ selectInfo }}</text>
+        <text class="select-hint">左右摇头选关 · 上下换行 · 单击进入 · 说「第 N 关」直接开始</text>
       </view>
     </view>
 
@@ -1838,6 +2081,161 @@ export default {
   background-color: rgba(0, 0, 0, 0.92);
   border: 1px solid var(--g72);
   border-radius: 6px;
+}
+
+/* ---------- 选关页 ---------- */
+
+.select-panel {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  width: 448px;
+  padding: 14px 16px;
+  background-color: rgba(0, 0, 0, 0.92);
+  border: 1px solid var(--g72);
+  border-radius: 6px;
+  box-sizing: border-box;
+}
+
+.select-head {
+  display: flex;
+  flex-direction: row;
+  justify-content: space-between;
+  align-items: center;
+  width: 100%;
+}
+
+.select-title {
+  font-family: sans-serif;
+  font-size: 16px;
+  font-weight: 500;
+  color: var(--g100);
+}
+
+.select-progress {
+  font-family: monospace;
+  font-size: 11px;
+  color: var(--g48);
+}
+
+/* 两行 × 5 列:方块 68px,列间 17px,行间 10px */
+.level-grid {
+  display: flex;
+  flex-direction: row;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 10px 17px;
+  width: 100%;
+}
+
+.level-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  align-items: center;
+  width: 68px;
+  height: 60px;
+  border: 1px solid var(--g24);
+  border-radius: 6px;
+  box-sizing: border-box;
+}
+
+.level-cleared {
+  border-color: var(--g48);
+  background-color: var(--g06);
+}
+
+.level-locked {
+  border-style: dashed;
+  border-color: var(--g24);
+}
+
+.level-focus {
+  border-width: 2px;
+  border-color: var(--g100);
+  background-color: var(--g12);
+}
+
+.level-num {
+  font-family: monospace;
+  font-size: 24px;
+  line-height: 28px;
+  font-weight: 500;
+  color: var(--g72);
+}
+
+.level-locked .level-num {
+  color: var(--g24);
+}
+
+.level-focus .level-num {
+  color: var(--g100);
+}
+
+.level-best {
+  font-family: sans-serif;
+  font-size: 10px;
+  line-height: 12px;
+  color: var(--g48);
+}
+
+/* 锁标志:上方半环 + 下方锁体,画在右上角 */
+.level-lock {
+  position: absolute;
+  left: 46px;
+  top: 6px;
+  width: 12px;
+  height: 13px;
+}
+
+.lock-shackle {
+  position: absolute;
+  left: 3px;
+  top: 0;
+  width: 6px;
+  height: 6px;
+  border: 1px solid var(--g48);
+  border-radius: 9999px;
+}
+
+.lock-body {
+  position: absolute;
+  left: 1px;
+  top: 5px;
+  width: 10px;
+  height: 8px;
+  border: 1px solid var(--g48);
+  border-radius: 2px;
+  background-color: var(--g12);
+}
+
+/* 当前所在关卡的实心角标 */
+.level-current {
+  position: absolute;
+  left: 5px;
+  top: 5px;
+  width: 5px;
+  height: 5px;
+  border-radius: 3px;
+  background-color: var(--g100);
+}
+
+.select-info {
+  font-family: sans-serif;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--g72);
+  text-align: center;
+}
+
+.select-hint {
+  font-family: sans-serif;
+  font-size: 10px;
+  line-height: 13px;
+  color: var(--g48);
+  text-align: center;
 }
 
 .panel-kicker {

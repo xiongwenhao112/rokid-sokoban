@@ -459,6 +459,68 @@ page.data.phase = 'clear';
 page.onVoiceResult({ resultIndex: 0, results: [[{ transcript: '重新游戏' }]] });
 check('voice restarts game', page.data.phase === 'play' && page.data.levelNo === '01' && page.data.movesText === '000');
 
+// ---- 选关页:解锁、光标移动、锁定拦截、语音选关 ----
+// 先清掉前面流程写下的解锁/成绩记录,从"全新玩家"状态开始测
+delete __store['sokoban.unlocked'];
+delete __store['sokoban.best'];
+delete __store['sokoban.level'];
+page.onLoad({});
+page.data.mode = 'head';
+page.openSelect();
+check('select opens with 10 cards', page.data.phase === 'select' && page.data.levelCards.length === 10);
+check('only level 1 unlocked initially', page.data.levelCards[0].locked === false && page.data.levelCards[1].locked === true);
+check('locked card shows in info', page.data.levelCards[9].locked === true);
+
+// 左右摇头移动光标(第 1 关 → 右 → 第 2 关)
+page.moveSelect('right');
+check('head right moves cursor', page.data.selectIndex === 1);
+check('cursor focus flag follows', page.data.levelCards[1].focus === true && page.data.levelCards[0].focus === false);
+page.moveSelect('left');
+check('head left moves back', page.data.selectIndex === 0);
+// 上下换行:第 1 关 → 下 → 第 6 关
+page.moveSelect('down');
+check('up/down switches row', page.data.selectIndex === 5);
+page.moveSelect('up');
+check('row switch is reversible', page.data.selectIndex === 0);
+
+// 选中未解锁关卡时应被拦截,不进入游戏
+page.refreshSelectCursor(4);
+page.confirmSelect();
+check('locked level blocked', page.data.phase === 'select' && page.data.selectInfo.indexOf('还锁着') > 0);
+
+// 选中已解锁关卡:载入该关并开局(head 模式会先走校准倒计时)
+page.refreshSelectCursor(0);
+page.confirmSelect();
+check(
+  'unlocked level enters game',
+  page.data.levelNo === '01' && (page.data.phase === 'calib' || page.data.phase === 'play')
+);
+page.cancelCalibration();
+
+// 通关后解锁下一关并记录最佳成绩
+page.recordClear(0, 12, 5);
+check('clearing unlocks next level', page.unlocked === 2);
+check('best score recorded', page.best['1'].m === 12 && page.best['1'].p === 5);
+page.recordClear(0, 20, 8);
+check('worse score does not overwrite', page.best['1'].m === 12);
+page.openSelect();
+check('cleared card shows best', page.data.levelCards[0].best === '12' && page.data.levelCards[1].locked === false);
+check('progress text updated', page.data.unlockedText === '1/10');
+
+// 中文数字语音选关
+page.onLoad({});
+page.onKeyUp(key('Enter'));
+await sleep(20);
+const voice3 = recognitions.at(-1);
+voice3.emitResult('第二关');
+check('voice picks unlocked level', page.data.levelNo === '02');
+voice3.emitResult('第九关');
+check('voice rejects locked level', page.data.levelNo === '02' && page.data.voiceStatus.indexOf('未解锁') > 0);
+voice3.emitResult('选关');
+check('voice opens select', page.data.phase === 'select');
+voice3.emitResult('返回');
+check('voice leaves select', page.data.phase !== 'select');
+
 // 生命周期清理不抛错
 page.onHide();
 page.onShow();
