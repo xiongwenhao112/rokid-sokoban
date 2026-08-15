@@ -114,23 +114,17 @@ console.log('[page smoke]');
 
 // Node 环境无 AbsoluteOrientationSensor => 应自动进入按键模式
 page.onLoad({});
-check('boot to ready', page.data.phase === 'ready');
+check('boot straight into play (zero click)', page.data.phase === 'play');
 check('fallback keys mode', page.data.mode === 'keys');
-check('voice control available', page.data.voiceSupported === true && page.data.voiceStatus === '待命');
-check('intro panel visible on ready', page.data.introShow === true && page.data.introAction.length > 0);
+// 零点击进入后语音已自动尝试开启,状态为「聆听中」(或被拒时的引导态)
+check('voice control available', page.data.voiceSupported === true && page.data.voiceStatus === '聆听中');
 check('level 1 loaded', page.data.levelNo === '01' && page.data.levelName === 'INTRO');
 check('board sized', page.data.boardW > 0 && page.data.boardH > 0 && page.data.cell >= 30);
 check('walls rendered', page.data.wallCells.length > 0);
 check('one box one target', page.data.boxViews.length === 1 && page.data.targetCells.length === 1);
 
-// 开始游戏(按键模式:无校准倒计时,直接开始)
-let e = key('Enter');
-page.onKeyUp(e);
-check('enter starts game', page.data.phase === 'play' && e.prevented);
-check('intro hides in play', page.data.introShow === false);
-
 // 按键模式:后滑(ArrowDown)顺时针转向 up -> right
-e = key('ArrowDown');
+let e = key('ArrowDown');
 page.onKeyUp(e);
 check('rotate to right', page.data.facing === 'right' && e.prevented);
 
@@ -261,30 +255,25 @@ check('resume from saved progress', page.data.levelNo === '03');
 page.onLoad({ level: 99 });
 check('bad query falls back to progress', page.data.levelNo === '03');
 
-// ---- 头控模式:校准倒计时 + 首次低头校准(手动切 head 模式,注入姿态基线) ----
+// ---- 头控模式:开局即校准(零点击)+ 首次低头校准 ----
 page.onLoad({});
 page.data.mode = 'head';
 page.lastPose = FAKE_POSE; // 模拟已收到姿态数据
+page.beginSession();       // 等价于 head 模式下 onLoad 的自动开局
 
-e = key('Enter');
-page.onKeyUp(e);
-check('head start enters calib', page.data.phase === 'calib' && e.prevented);
-check('countdown in intro panel at 3', page.data.introShow === true && page.data.introAction.indexOf('校准中 3') === 0);
+check('head session enters calib without click', page.data.phase === 'calib');
+check('countdown shows on top banner', page.data.guideShow === true && page.data.guideText.indexOf('校准中 3') === 0);
 
-e = key('Enter'); // 倒计时期间输入被忽略
+e = key('Enter'); // 倒计时期间单击被忽略
 page.onKeyUp(e);
-check('input ignored during calib', page.data.phase === 'calib' && e.prevented);
+check('click ignored during calib', page.data.phase === 'calib' && e.prevented);
 
 await sleep(1150);
-check('countdown ticks to 2', page.data.introAction.indexOf('校准中 2') === 0);
+check('countdown ticks to 2', page.data.guideText.indexOf('校准中 2') === 0);
 
 await sleep(2200); // 累计约 3.3s:首次使用,进入低头校准
 check('calib finishes into probe', page.data.phase === 'probe');
-check('probe stays in same intro panel', page.data.introShow === true && page.data.introAction === '请低头看向地面');
-
-e = key('Enter'); // 低头校准期间输入被忽略
-page.onKeyUp(e);
-check('input ignored during probe', page.data.phase === 'probe' && e.prevented);
+check('probe prompts on banner', page.data.guideShow === true && page.data.guideText === '请低头看向地面');
 
 // 模拟低头:原始垂直信号 +12,连续 3 帧
 page.probeDetect(12);
@@ -295,26 +284,28 @@ check('probe learns sign and starts', page.data.phase === 'play');
 check('probe stored sign -1', __store[SIGN_KEY] === -1);
 check('probe done hint', page.data.statusText.indexOf('方向校准完成') === 0);
 
-// 游戏中单击 => 2 秒重新校准:用顶部横幅倒计时,不弹面板
+// 游戏中单击 => 2 秒重新校准:顶部横幅倒计时,棋盘保持可见
 e = key('Enter');
 page.onKeyUp(e);
 check(
   'recenter uses banner countdown',
   page.data.phase === 'calib' &&
-    page.data.introShow === false &&
     page.data.guideShow === true &&
     page.data.guideText.indexOf('校准中 2') === 0
 );
 
 // 校准中切后台 => 回到开始页(介绍面板重新显示)
+// 校准中切后台:回到前台自动重新校准,不再退回开始页
 page.onHide();
-check('hide during calib returns to ready', page.data.phase === 'ready' && page.data.introShow === true);
+check('hide during calib schedules restart', page.needRestartSession === true);
+page.onShow();
+check('show after interrupted calib recalibrates', page.data.phase === 'calib' && page.needRestartSession !== true);
 
-// ---- 已学习方向:再次开始跳过低头校准 ----
+// ---- 已学习方向:再次开局跳过低头校准 ----
 page.onLoad({});
 page.data.mode = 'head';
 page.lastPose = FAKE_POSE;
-page.onKeyUp(key('Enter'));
+page.beginSession();
 await sleep(3400);
 check('stored sign skips probe', page.data.phase === 'play');
 
@@ -322,9 +313,7 @@ check('stored sign skips probe', page.data.phase === 'play');
 page.nextLevel();
 check(
   'head next level enters calib',
-  page.data.phase === 'calib' &&
-    page.data.introShow === false &&
-    page.data.guideText.indexOf('校准中 3') === 0
+  page.data.phase === 'calib' && page.data.guideText.indexOf('校准中 3') === 0
 );
 await sleep(3400);
 check('level-start calib finishes into play', page.data.phase === 'play');
@@ -338,30 +327,35 @@ check('host focus restores', page.hostFocused === true);
 page.onLoad({});
 page.data.mode = 'head';
 page.lastPose = FAKE_POSE;
-page.onKeyUp(key('Enter'));
+page.beginSession();
 page.onHostBlur();
-check('host blur during calib returns to ready', page.data.phase === 'ready' && page.data.introShow === true);
+check('host blur during calib schedules restart', page.needRestartSession === true);
 page.onHostFocus();
+check('host focus recalibrates', page.data.phase === 'calib');
 
-// ---- 开始页后滑:重置方向校准 ----
+// ---- 开局倒计时期间:后滑重置方向校准 ----
 page.onLoad({});
 page.data.mode = 'head';
+page.beginSession();
 e = key('ArrowDown');
 page.onKeyUp(e);
-check('ready reset clears stored sign', !(SIGN_KEY in __store) && e.prevented);
-check('reset hint shown', page.data.introHint.indexOf('已重置方向校准') === 0);
+check('calib swipe-back clears stored sign', !(SIGN_KEY in __store) && e.prevented);
+check('reset hint shown', page.data.statusText.indexOf('已重置方向') === 0);
 
-// ---- 开始页前滑:清除进度,从第 1 关开始 ----
+// ---- 开局倒计时期间:前滑清除进度,从第 1 关开始 ----
 page.onLoad({ level: 4 });
 check('level 4 loaded before reset', page.data.levelNo === '04');
+page.data.mode = 'head';
+page.beginSession();
 e = key('ArrowUp');
 page.onKeyUp(e);
 check(
-  'ready swipe-forward restarts whole game',
-  page.data.levelNo === '01' && page.data.introHint.indexOf('已重置进度') === 0 && e.prevented
+  'calib swipe-forward restarts whole game',
+  page.data.levelNo === '01' && page.data.statusText.indexOf('已重置进度') === 0 && e.prevented
 );
 
-// ---- 中央提示横幅状态机 ----
+// ---- 顶部提示横幅状态机 ----
+page.cancelCalibration(); // 清掉上一段残留的倒计时,避免干扰横幅断言
 page.showGuide('need', '校准中 2', '');
 check('guide banner shows', page.data.guideShow === true && page.data.guideDone === false && page.data.guideText === '校准中 2');
 page.showGuide('done', '自动校准', '');

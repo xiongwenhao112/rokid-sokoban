@@ -108,10 +108,7 @@ function formatDelta(value) {
 
 export default {
   data: {
-    phase: 'boot',          // boot | ready | calib | probe | play | win | clear
-    introShow: false,       // 玩法介绍面板(ready/calib/probe 全程复用同一块面板)
-    introAction: '',        // 面板底部动作行(单击开始 / 校准倒计时 / 低头提示)
-    introHint: '',          // 面板底部辅助小字
+    phase: 'boot',          // boot | calib | probe | play | win | clear
     mode: 'head',           // head | keys
     levelIndex: 0,
     levelName: '',
@@ -147,6 +144,17 @@ export default {
   },
 
   onLoad(query) {
+    // 防御:页面重载时清掉可能残留的定时器,避免孤儿回调改动新一局的状态
+    this.cancelCalibration();
+    this.cancelProbe();
+    if (this.winTimer) {
+      clearTimeout(this.winTimer);
+      this.winTimer = null;
+    }
+    if (this.guideTimer) {
+      clearTimeout(this.guideTimer);
+      this.guideTimer = null;
+    }
     this.game = null;
     this.undoStack = [];
     this.sensor = null;
@@ -165,7 +173,6 @@ export default {
     this.voiceBlocked = false;
     this.voiceEverStarted = false;
     this.pageVisible = true;
-    this.calibInBanner = false;
     this.hostFocused = true;
     this.initSfx();
     const voiceReady = this.setupVoice();
@@ -203,7 +210,6 @@ export default {
     const sensorReady = this.setupSensor();
     this.loadLevel(startLevel);
     this.setData({
-      phase: 'ready',
       mode: sensorReady ? 'head' : 'keys',
       voiceSupported: voiceReady,
       voiceListening: false,
@@ -211,20 +217,30 @@ export default {
       voiceText: '',
       voiceDir: '',
       statusText: '',
-      introShow: true,
-      introAction: sensorReady ? '单击镜腿开始' : '单击开始(按键模式)',
-      introHint: sensorReady
-        ? '前滑 从第 1 关开始 · 后滑 重置方向校准'
-        : '未检测到姿态传感器 · 前滑 从第 1 关开始',
     });
+    // 零点击进入:棋盘立即可见,校准用顶部横幅倒计时,不再挡一层开始页
+    this.beginSession();
+  },
+
+  // 进入一局:头控模式先做开局校准,按键模式直接开玩
+  beginSession() {
+    if (this.data.mode === 'head') {
+      this.beginCalibration(CALIB_SECONDS_START);
+    } else {
+      this.enterPlay();
+    }
   },
 
   onShow() {
     this.pageVisible = true;
     if (this.sensor && this.data.mode === 'head') {
       try {
-      this.sensor.start();
+        this.sensor.start();
       } catch (_error) {}
+    }
+    if (this.needRestartSession) {
+      this.needRestartSession = false;
+      this.beginSession();
     }
     this.startVoiceRecognition();
   },
@@ -234,17 +250,11 @@ export default {
     this.stopSensor();
     this.pauseVoiceRecognition();
     if (this.data.phase === 'calib' || this.data.phase === 'probe') {
+      // 校准被打断:回到前台时重新校准,不再退回开始页
       this.cancelCalibration();
       this.cancelProbe();
       this.showGuide('', '', '');
-      this.calibInBanner = false;
-      this.setData({
-        phase: 'ready',
-        statusText: '',
-        introShow: true,
-        introAction: '单击镜腿开始',
-        introHint: '前滑 从第 1 关开始 · 后滑 重置方向校准',
-      });
+      this.needRestartSession = true;
     }
   },
 
@@ -269,17 +279,11 @@ export default {
     this.hostFocused = false;
     this.pauseVoiceRecognition();
     if (this.data.phase === 'calib' || this.data.phase === 'probe') {
+      // 校准被打断:回焦后重新校准
       this.cancelCalibration();
       this.cancelProbe();
       this.showGuide('', '', '');
-      this.calibInBanner = false;
-      this.setData({
-        phase: 'ready',
-        statusText: '',
-        introShow: true,
-        introAction: this.data.mode === 'head' ? '单击镜腿开始' : '单击开始(按键模式)',
-        introHint: '',
-      });
+      this.needRestartSession = true;
     } else if (this.data.phase === 'play' && this.data.mode === 'head') {
       this.headCtl.holdUntilCenter();
       this.setData({ headReady: false });
@@ -288,6 +292,10 @@ export default {
 
   onHostFocus() {
     this.hostFocused = true;
+    if (this.needRestartSession) {
+      this.needRestartSession = false;
+      this.beginSession();
+    }
     this.startVoiceRecognition();
   },
 
@@ -516,7 +524,7 @@ export default {
     }
     // 只对单字做同音容错:ASR 常把"右"听成"有/又/游"、"左"听成"做/坐"。
     // 限制为单字可避免"工作""没有"这类常用双字词误触发。
-    if (t.length === 1) {
+    if (t.length === 1 || /^[a-z]+$/.test(t)) {
       // you:右/有/又/游/由/油/佑/优/柚
       if (/(有|又|游|由|油|佑|优|柚|you)/.test(t)) {
         return 'right';
@@ -671,33 +679,18 @@ export default {
   // 带倒计时的校准:提示目视前方,期间持续采样,结束时用平均姿态做基准
   // useBanner: true = 顶部横幅倒计时(游戏中重校准 / 每关开局),不弹面板;
   //            false = 在玩法介绍面板内倒计时(首次进入游戏)
-  beginCalibration(seconds, useBanner) {
+  // 校准全程用顶部横幅倒计时,棋盘保持可见,不再弹面板遮挡
+  beginCalibration(seconds) {
     this.cancelCalibration();
     this.showGuide('', '', '');
     this.calibSamples = [];
     this.calibRemaining = seconds;
-    this.calibInBanner = !!useBanner;
-    if (useBanner) {
-      this.setData({ phase: 'calib', headDir: '' });
-      this.showGuide('need', '校准中 ' + seconds + ' · 请目视前方', '');
-    } else {
-      // 开始流程:在玩法介绍面板内原地倒计时
-      this.setData({
-        phase: 'calib',
-        headDir: '',
-        introShow: true,
-        introAction: '校准中 ' + seconds + ' · 请目视前方,保持不动',
-        introHint: '',
-      });
-    }
+    this.setData({ phase: 'calib', headDir: '' });
+    this.showGuide('need', '校准中 ' + seconds + ' · 请目视前方', '');
     this.calibTimer = setInterval(() => {
       this.calibRemaining -= 1;
       if (this.calibRemaining >= 1) {
-        if (this.calibInBanner) {
-          this.showGuide('need', '校准中 ' + this.calibRemaining + ' · 请目视前方', '');
-        } else {
-          this.setData({ introAction: '校准中 ' + this.calibRemaining + ' · 请目视前方,保持不动' });
-        }
+        this.showGuide('need', '校准中 ' + this.calibRemaining + ' · 请目视前方', '');
       } else {
         this.finishCalibration();
       }
@@ -722,20 +715,13 @@ export default {
     }
     this.calibSamples = [];
 
-    // 游戏中横幅式重新校准:直接回到游戏并给完成反馈
-    if (this.calibInBanner) {
-      this.calibInBanner = false;
-      this.enterPlay('已重新校准');
-      this.showGuide('done', '校准完成', '');
-      return;
-    }
-
-    // 首次使用且未学习过上下方向:进入一次性"低头校准"
+    // 首次使用(或用户说"方向反了")且未学过上下方向:先做一次低头校准
     if (this.data.mode === 'head' && !this.storedSign && baseline) {
       this.beginProbe();
       return;
     }
-    this.enterPlay('校准完成 · 转头/抬头低头移动 · 单击重新校准');
+    this.enterPlay();
+    this.showGuide('done', '校准完成', '');
   },
 
   // ---------- 低头校准(一次性自动确定上下方向) ----------
@@ -746,18 +732,16 @@ export default {
     this.probeHits = 0;
     this.setData({
       phase: 'probe',
-      statusText: '',
-      introShow: true,
-      introAction: '请低头看向地面',
-      introHint: '首次使用确定上下方向,只做一次;检测到低头后自动开始',
+      statusText: '首次使用:确认上下方向,只做一次',
     });
+    this.showGuide('need', '请低头看向地面', '');
     this.probeTimer = setTimeout(() => {
       this.probeTimer = null;
       if (this.data.phase !== 'probe') {
         return;
       }
       this.headCtl.holdUntilCenter();
-      this.enterPlay('未检测到低头,使用默认上下方向;若反了可在开始页后滑重置');
+      this.enterPlay('未检测到低头,使用默认上下方向;说「方向反了」可重测');
     }, PROBE_TIMEOUT_MS);
   },
 
@@ -799,9 +783,6 @@ export default {
     this.voiceWanted = !!this.voice;
     this.setData({
       phase: 'play',
-      introShow: false,
-      introAction: '',
-      introHint: '',
       statusText:
         message ||
         (this.data.mode === 'head'
@@ -901,13 +882,6 @@ export default {
 
   // ---------- 游戏动作 ----------
 
-  startGame() {
-    if (this.data.mode === 'head') {
-      this.beginCalibration(CALIB_SECONDS_START);
-    } else {
-      this.enterPlay();
-    }
-  },
 
   stepDir(dir, source) {
     const delta = DIR_DELTA[dir];
@@ -1010,7 +984,7 @@ export default {
     this.stopVoiceRecognition();
     this.loadLevel(0);
     if (this.data.mode === 'head') {
-      this.beginCalibration(CALIB_SECONDS_START, true);
+      this.beginCalibration(CALIB_SECONDS_START);
     } else {
       this.enterPlay('重新游戏 · 第 1 关');
     }
@@ -1025,7 +999,7 @@ export default {
     }
     // 每关开局重新校准:顶部横幅倒计时,目视前方重定零点(按键模式无需校准)
     if (this.data.mode === 'head') {
-      this.beginCalibration(CALIB_SECONDS_START, true);
+      this.beginCalibration(CALIB_SECONDS_START);
     } else {
       this.enterPlay();
     }
@@ -1089,34 +1063,24 @@ export default {
     const mode = this.data.mode;
     const code = event.code;
 
-    if (phase === 'ready') {
-      if (code === 'Enter') {
-        event.preventDefault();
-        this.armVoice();
-        this.startGame();
-      } else if (code === 'ArrowUp') {
-        // 清除进度,从第 1 关重新开始(重开整个游戏的非语音入口)
+    if (phase === 'calib' || phase === 'probe') {
+      // 开局倒计时期间提供两个重置入口(游戏中按键另有用途)
+      if (code === 'ArrowUp') {
         event.preventDefault();
         try {
           wx.removeStorageSync(LEVEL_STORE_KEY);
         } catch (_error) {}
         this.loadLevel(0);
-        this.setData({ introHint: '已重置进度 · 将从第 1 关开始' });
+        this.setData({ statusText: '已重置进度 · 从第 1 关开始' });
       } else if (code === 'ArrowDown' && mode === 'head') {
-        // 重置已学习的上下方向,下次开始将重新做低头校准
         event.preventDefault();
         try {
           wx.removeStorageSync(SIGN_STORE_KEY);
         } catch (_error) {}
         this.storedSign = 0;
-        this.setData({ introHint: '已重置方向校准,开始后将重新低头检测' });
-      }
-      return;
-    }
-
-    if (phase === 'calib' || phase === 'probe') {
-      // 校准期间忽略输入,保持动作干净
-      if (code === 'Enter') {
+        this.setData({ statusText: '已重置方向 · 稍后请按提示低头' });
+      } else if (code === 'Enter') {
+        // 校准中忽略单击,保持采样干净
         event.preventDefault();
       }
       return;
@@ -1149,7 +1113,7 @@ export default {
         event.preventDefault();
         // 按键回调是宿主认可的交互调用点,借这一下解除熔断并开启语音
         this.startVoiceRecognition(true);
-        this.beginCalibration(CALIB_SECONDS_RECENTER, true);
+        this.beginCalibration(CALIB_SECONDS_RECENTER);
       } else if (code === 'ArrowUp') {
         event.preventDefault();
         this.undoMove();
@@ -1197,7 +1161,6 @@ export default {
           <view class="meter-tick meter-right {{ headDir === 'RIGHT' ? 'meter-on' : '' }}"></view>
           <view class="meter-core"></view>
         </view>
-        <text class="hud-delta" ink:if="{{ mode === 'head' }}">Y{{ headYawText }} P{{ headPitchText }}</text>
       </view>
     </view>
 
@@ -1225,6 +1188,10 @@ export default {
           <text class="side-key">校准/语音</text>
           <text class="side-val">单击</text>
         </view>
+        <view class="side-item" ink:if="{{ mode === 'head' }}">
+          <text class="side-key">退出游戏</text>
+          <text class="side-val">双击</text>
+        </view>
 
         <view class="side-item" ink:if="{{ mode === 'keys' }}">
           <text class="side-key">前进一步</text>
@@ -1241,6 +1208,10 @@ export default {
         <view class="side-item" ink:if="{{ mode === 'keys' }}">
           <text class="side-key">重开游戏</text>
           <text class="side-val">说重新游戏</text>
+        </view>
+        <view class="side-item" ink:if="{{ mode === 'keys' }}">
+          <text class="side-key">退出游戏</text>
+          <text class="side-val">双击</text>
         </view>
 
         <view class="side-divider"></view>
@@ -1307,21 +1278,6 @@ export default {
     <view class="guide-wrap">
       <view class="guide-banner {{ guideShow ? 'guide-on' : '' }} {{ guideDone ? 'guide-banner-done' : '' }}">
         <text class="guide-text">{{ guideText }}</text>
-      </view>
-    </view>
-
-    <view class="overlay" ink:if="{{ introShow }}">
-      <view class="panel">
-        <text class="panel-kicker">HEAD + VOICE SOKOBAN</text>
-        <text class="panel-title">推箱子</text>
-        <text class="panel-line" ink:if="{{ mode === 'head' }}">转头 / 抬头低头 = 上下左右移动推箱</text>
-        <text class="panel-line" ink:if="{{ mode === 'head' }}">走一步 → 停稳约 1 秒自动就绪 → 再走</text>
-        <text class="panel-line" ink:if="{{ mode === 'head' }}">单击 重新校准 · 前滑 撤销 · 后滑 重开</text>
-        <text class="panel-line" ink:if="{{ mode === 'keys' }}">前滑 前进 · 后滑 转向 · 单击 撤销</text>
-        <text class="panel-line" ink:if="{{ voiceSupported }}">也可直接说「上、下、左、右」移动</text>
-        <view class="panel-divider"></view>
-        <text class="panel-action">{{ introAction }}</text>
-        <text class="panel-hint">{{ introHint }}</text>
       </view>
     </view>
 
