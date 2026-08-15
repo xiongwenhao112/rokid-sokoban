@@ -208,8 +208,8 @@ console.log('[euler]');
   );
 }
 
-// ---------- 4. 头控状态机 ----------
-// 测试固定自己的调参,不依赖 HEAD_TUNING 默认值(默认值属于真机手感,可自由调整)
+// ---------- 4. 头控状态机(自动校准制) ----------
+// 测试固定自己的调参,不依赖 HEAD_TUNING 默认值
 const TUNE = {
   alpha: 1,
   yawTrigger: 15,
@@ -219,53 +219,86 @@ const TUNE = {
   yawSign: 1,
   pitchSign: 1,
   driftAdaptRate: 0,
-  rescueAfterMs: 0,
-  stableMotionDeg: 0.25,
-  centerDwellMs: 0,
+  rescueAfterMs: 500,
+  stableMotionDeg: 0.4,
 };
+
+// 持续喂同一姿态,直到自动校准触发;返回 { r, t }
+function settle(ctl, pose, from) {
+  let t = from;
+  for (let i = 0; i < 80; i += 1) {
+    t += 50;
+    const r = ctl.update(pose, t);
+    if (r.event === 'rescued') {
+      return { r, t };
+    }
+  }
+  return { r: null, t };
+}
 
 console.log('[headctl]');
 {
-  const mk = (yaw, pitch, roll = 0) => ({ roll, pitch, yaw }); // 无 up => 走欧拉回退通道
+  const mk = (yaw, pitch, roll = 0) => ({ roll, pitch, yaw }); // 无 up => 欧拉回退通道
 
-  // —— 严格单步 + 归位门 ——
-  const ctl = createHeadController(TUNE); // alpha=1 关闭平滑便于断言
-  ctl.calibrate(mk(100, 0));
+  // —— 基本循环:触发 -> 锁定 -> 停稳 0.5s 自动校准 -> 再触发 ——
+  const ctl = createHeadController(TUNE);
+  ctl.calibrate(mk(0, 0));
 
-  let r = ctl.update(mk(100, 0), 0);
+  let r = ctl.update(mk(0, 0), 0);
   check('centered => armed, no dir', r.dir === null && !r.step && r.armed);
 
-  r = ctl.update(mk(120, 0), 100); // +20° 超过 15° => left,并锁定
-  check('yaw+ => left step & lock', r.dir === 'left' && r.step && !r.armed);
+  r = ctl.update(mk(20, 0), 50); // 超阈值 => left,并锁定
+  check('step fires and locks', r.dir === 'left' && r.step && !r.armed);
+  check('locked shows offAxis', r.offAxis === 'left');
 
-  r = ctl.update(mk(120, 0), 300);
-  check('held, no auto-walk', !r.step);
+  r = ctl.update(mk(20, 0), 100);
+  check('held, no auto-walk', !r.step && !r.armed);
 
-  r = ctl.update(mk(120, 0), 5000);
-  check('held long, still no auto-walk', !r.step);
+  r = ctl.update(mk(-20, 0), 150); // 锁定期间摆到反向:不触发
+  check('opposite swing while locked blocked', !r.step && !r.armed);
+  check('offAxis tracks live deflection', r.offAxis === 'right');
 
-  r = ctl.update(mk(80, 0), 5100); // 未归位直接摆到反向(-20°)
-  check('flip without recenter blocked', !r.step && !r.armed);
+  const s1 = settle(ctl, mk(-20, 0), 200); // 停在 -20°,连续停稳 => 自动校准
+  check('auto-calib fires after stillness', s1.r !== null && s1.r.event === 'rescued' && s1.r.armed);
+  check('auto-calib zeroes at current pose', s1.r !== null && Math.abs(s1.r.dYaw) < 1e-9 && Math.abs(s1.r.dPitch) < 1e-9);
+  check('auto-calib takes at least rescueAfterMs', s1.t - 200 >= 500, 't=' + s1.t);
 
-  r = ctl.update(mk(70, 0), 5150); // 反向压得更深也不触发
-  check('deep flip still blocked', !r.step && !r.armed);
+  r = ctl.update(mk(-20, 0), s1.t + 50); // 新零点就在这里:不触发
+  check('event fires only once', r.event === null && !r.step && r.armed);
 
-  r = ctl.update(mk(100, -20), 5200); // 未归位就低头,同样不触发
-  check('vertical while locked blocked', !r.step && !r.armed);
+  r = ctl.update(mk(-40, 0), s1.t + 100); // 相对新零点 -20 => right
+  check('next step from new zero', r.step && r.dir === 'right');
 
-  r = ctl.update(mk(102, 3), 5300); // 双轴都回中立区 => 解锁
-  check('recenter unlocks', r.armed && r.dir === null && !r.step);
+  // —— 移动中不计时:持续晃动永不自动校准 ——
+  const ctlMv = createHeadController(TUNE);
+  ctlMv.calibrate(mk(0, 0));
+  ctlMv.update(mk(20, 0), 0); // 锁定
+  let rescuedWhileMoving = false;
+  let wob = 20;
+  for (let i = 1; i <= 60; i += 1) {
+    wob = wob === 20 ? 22 : 20; // 每帧 2° 抖动 => 运动量约 2 > 0.4
+    const rr = ctlMv.update(mk(wob, 0), i * 50);
+    if (rr.event === 'rescued') {
+      rescuedWhileMoving = true;
+    }
+  }
+  check('no auto-calib while moving', !rescuedWhileMoving);
 
-  r = ctl.update(mk(100, 14), 5400); // 解锁后抬头 => up
-  check('vertical fires after recenter', r.dir === 'up' && r.step);
-
-  ctl.update(mk(100, 2), 5500); // 归位
-  r = ctl.update(mk(100, -14), 5600); // 低头 => down
-  check('down after recenter', r.dir === 'down' && r.step);
-
-  ctl.update(mk(100, 1), 5700); // 归位
-  r = ctl.update(mk(120, 0), 5800); // 再次向左 => 又走一步
-  check('re-entry steps again', r.dir === 'left' && r.step);
+  // —— holdUntilCenter:需先观察到明显运动,停稳计时才生效 ——
+  const ctlH = createHeadController(TUNE);
+  ctlH.calibrate(mk(0, 0));
+  ctlH.holdUntilCenter();
+  let rescuedTooEarly = false;
+  for (let i = 0; i < 30; i += 1) {
+    const rr = ctlH.update(mk(5, 0), i * 50); // 一直保持不动
+    if (rr.event === 'rescued') {
+      rescuedTooEarly = true;
+    }
+  }
+  check('holdUntilCenter waits for motion first', !rescuedTooEarly);
+  ctlH.update(mk(25, 0), 2000); // 明显运动一次
+  const s2 = settle(ctlH, mk(25, 0), 2000); // 然后停稳 => 自动校准
+  check('holdUntilCenter releases after move+still', s2.r !== null && s2.r.armed);
 
   // —— 连走模式(显式开启 repeatMs)——
   const ctlRep = createHeadController(Object.assign({}, TUNE, { repeatMs: 520 }));
@@ -282,9 +315,9 @@ console.log('[headctl]');
   ctlR.calibrate(mk(0, 0, 90));
   r = ctlR.update(mk(0, 0, 104), 0); // Δroll=+14 => up
   check('fallback roll drives up', r.dir === 'up' && r.step, 'dPitch=' + r.dPitch);
-  r = ctlR.update(mk(0, 0, 96), 100); // 6° < 6.6 => 归位
-  check('fallback roll releases', r.armed && r.dir === null);
-  r = ctlR.update(mk(0, 0, 76), 200); // Δroll=-14 => down
+  const s3 = settle(ctlR, mk(0, 0, 104), 0); // 停稳 => 零点移到 104
+  check('fallback roll re-arms', s3.r !== null && s3.r.armed);
+  r = ctlR.update(mk(0, 0, 90), s3.t + 50); // 相对新零点 -14 => down
   check('fallback roll drives down', r.dir === 'down' && r.step);
 
   // —— 欧拉回退:双通道取幅度大的 ——
@@ -312,18 +345,27 @@ console.log('[headctl]');
   check('yaw wrap crosses 180', r.dir === 'left' && r.step, 'dYaw=' + r.dYaw);
 
   // —— 符号翻转 ——
-  const ctl4 = createHeadController(Object.assign({}, TUNE, { yawSign: -1, pitchSign: -1 }));
+  const ctl4 = createHeadController(Object.assign({}, TUNE, { yawSign: -1 }));
   ctl4.calibrate(mk(0, 0));
   r = ctl4.update(mk(20, 0), 0);
   check('yawSign flip', r.dir === 'right' && r.step);
-  ctl4.update(mk(2, 0), 50); // 归位
-  r = ctl4.update(mk(0, 20), 100);
+
+  const ctl4b = createHeadController(Object.assign({}, TUNE, { pitchSign: -1 }));
+  ctl4b.calibrate(mk(0, 0));
+  r = ctl4b.update(mk(0, 20), 0);
   check('pitchSign flip', r.dir === 'down' && r.step);
 
   const ctlRS = createHeadController(Object.assign({}, TUNE, { pitchSign: -1 }));
   ctlRS.calibrate(mk(0, 0, 90));
   r = ctlRS.update(mk(0, 0, 104), 0); // +14 * -1 => down
   check('pitchSign applies to roll channel', r.dir === 'down' && r.step);
+
+  // —— setPitchSign:运行时翻转(低头校准用) ——
+  const ctlSP = createHeadController(TUNE);
+  ctlSP.calibrate(mk(0, 0));
+  ctlSP.setPitchSign(-1);
+  r = ctlSP.update(mk(0, 14), 0);
+  check('setPitchSign flips at runtime', r.dir === 'down' && r.step);
 
   // —— 未校准时首帧自动校准 ——
   const ctl5 = createHeadController(TUNE);
@@ -332,113 +374,16 @@ console.log('[headctl]');
   r = ctl5.update(mk(75, 5), 100);
   check('auto calibrated baseline works', r.dir === 'left' && r.step);
 
-  // —— setPitchSign:运行时翻转上下方向(低头校准用) ——
-  const ctlSP = createHeadController(TUNE);
-  ctlSP.calibrate(mk(0, 0));
-  ctlSP.setPitchSign(-1);
-  r = ctlSP.update(mk(0, 14), 0); // +14 * -1 => down
-  check('setPitchSign flips at runtime', r.dir === 'down' && r.step);
-
-  // —— holdUntilCenter:锁定直到归位 ——
-  const ctlH = createHeadController(TUNE);
-  ctlH.calibrate(mk(0, 0));
-  ctlH.holdUntilCenter();
-  r = ctlH.update(mk(20, 0), 0); // 未归位,超阈值也不触发
-  check('holdUntilCenter blocks', !r.step && !r.armed);
-  r = ctlH.update(mk(2, 0), 100); // 归位解锁
-  check('holdUntilCenter releases on center', r.armed && !r.step);
-  r = ctlH.update(mk(20, 0), 200);
-  check('after hold release triggers', r.step && r.dir === 'left');
-
-  // —— 游戏中自动校准(漂移自适应) ——
-  const ctlDr = createHeadController(Object.assign({}, TUNE, { driftAdaptRate: 0.5 }));
+  // —— 漂移自适应(解锁等待期,中立区内) ——
+  const ctlDr = createHeadController(Object.assign({}, TUNE, { driftAdaptRate: 0.5, rescueAfterMs: 0 }));
   ctlDr.calibrate(mk(0, 0));
   for (let i = 0; i < 12; i += 1) {
-    ctlDr.update(mk(6, 0), i * 16); // 中立区内的持续小偏移被缓慢吸收
+    ctlDr.update(mk(6, 0), i * 16);
   }
   r = ctlDr.update(mk(6, 0), 300);
   check('drift adapts baseline in neutral', Math.abs(r.dYaw) < 1.5, 'dYaw=' + r.dYaw);
-  r = ctlDr.update(mk(26, 0), 400); // 吸收后以新基准触发:26-6=20 => left
+  r = ctlDr.update(mk(26, 0), 400); // 相对吸收后的基准 +20 => left
   check('adapted baseline still triggers', r.dir === 'left' && r.step);
-
-  const ctlDr2 = createHeadController(Object.assign({}, TUNE, { driftAdaptRate: 0.5 }));
-  ctlDr2.calibrate(mk(0, 0));
-  ctlDr2.update(mk(20, 0), 0); // 触发并锁定
-  for (let i = 1; i < 12; i += 1) {
-    ctlDr2.update(mk(20, 0), i * 16); // 锁定且偏转中:不吸收
-  }
-  r = ctlDr2.update(mk(20, 0), 300);
-  check('no drift adapt while deflected', Math.abs(r.dYaw - 20) < 0.5, 'dYaw=' + r.dYaw);
-
-  // —— 状态事件与偏向指示 ——
-  const ctlEv = createHeadController(TUNE);
-  ctlEv.calibrate(mk(0, 0));
-  r = ctlEv.update(mk(20, 0), 100); // 触发并锁定
-  check('locked shows offAxis', r.offAxis === 'left' && !r.armed && r.event === null);
-  r = ctlEv.update(mk(12, 0), 200); // 仍在中立区外(12 > 8.25)
-  check('still locked, offAxis live', r.offAxis === 'left' && !r.armed);
-  r = ctlEv.update(mk(2, 0), 300); // 回正
-  check('recentered event fires', r.event === 'recentered' && r.armed && r.offAxis === null);
-  r = ctlEv.update(mk(2, 0), 400);
-  check('event only once', r.event === null && r.armed);
-
-  // —— 卡死自愈:锁定超时 + 头部停稳 => 以当前姿态重建基准 ——
-  const ctlRes = createHeadController(Object.assign({}, TUNE, { rescueAfterMs: 400 }));
-  ctlRes.calibrate(mk(0, 0));
-  r = ctlRes.update(mk(20, 0), 100); // 触发并锁定(lockedAt=100)
-  check('rescue: step locks', r.step && !r.armed);
-  r = ctlRes.update(mk(20, 0), 300); // 停在 20°,未到超时
-  check('rescue: not yet', r.event === null && !r.armed);
-  r = ctlRes.update(mk(20, 0), 520); // 超时且稳定 => 自愈
-  check('rescue fires', r.event === 'rescued' && r.armed && Math.abs(r.dYaw) < 1e-9, 'dYaw=' + r.dYaw);
-  r = ctlRes.update(mk(20, 0), 600); // 新基准 = 20°:不再触发
-  check('rescue rebased baseline', !r.step && r.dir === null);
-  r = ctlRes.update(mk(40, 0), 700); // 相对新基准 +20 => left
-  check('rescue: play continues from new center', r.step && r.dir === 'left');
-
-  // 自愈不打断移动中的头(运动量大时不触发)
-  const ctlRes2 = createHeadController(Object.assign({}, TUNE, { rescueAfterMs: 200, alpha: 1 }));
-  ctlRes2.calibrate(mk(0, 0));
-  ctlRes2.update(mk(20, 0), 0);
-  let moved = 12;
-  let rescuedWhileMoving = false;
-  for (let i = 1; i <= 10; i += 1) {
-    moved = moved === 12 ? 28 : 12; // 头一直大幅晃动
-    const rr = ctlRes2.update(mk(moved, 0), i * 100);
-    if (rr.event === 'rescued') {
-      rescuedWhileMoving = true;
-    }
-  }
-  check('rescue waits for stillness', !rescuedWhileMoving);
-
-  // holdUntilCenter 场景不触发自愈(由用户正常回正解锁)
-  const ctlRes3 = createHeadController(Object.assign({}, TUNE, { rescueAfterMs: 200 }));
-  ctlRes3.calibrate(mk(0, 0));
-  ctlRes3.holdUntilCenter();
-  r = ctlRes3.update(mk(20, 0), 5000);
-  r = ctlRes3.update(mk(20, 0), 9000); // 停稳且远超超时,但 lockedAt=0 不自愈
-  check('no rescue after holdUntilCenter', r.event === null && !r.armed);
-  r = ctlRes3.update(mk(2, 0), 9100);
-  check('holdUntilCenter still unlocks by recenter', r.event === 'recentered' && r.armed);
-
-  // —— 回正停留:快速回摆"穿过中心冲到对侧"不误触发 ——
-  const ctlDw = createHeadController(Object.assign({}, TUNE, { centerDwellMs: 250 }));
-  ctlDw.calibrate(mk(0, 0));
-  r = ctlDw.update(mk(20, 0), 0); // 向左走一步,锁定
-  check('dwell: step locks', r.step && !r.armed);
-  r = ctlDw.update(mk(2, 0), 100); // 快速回摆穿过中心:开始停留计时,不解锁
-  check('dwell: crossing center not unlocked yet', !r.armed && r.settling && r.event === null);
-  r = ctlDw.update(mk(-20, 0), 150); // 冲过头到对侧触发区:仍锁定,不走反向
-  check('dwell: overshoot fires nothing', !r.step && !r.armed && r.event === null);
-  check('dwell: overshoot shows offAxis', r.offAxis === 'right');
-  r = ctlDw.update(mk(-2, 0), 300); // 收回中心,重新计时
-  check('dwell: settle restarts timer', r.settling && !r.armed);
-  r = ctlDw.update(mk(-2, 0), 400); // 停留 100ms,未满
-  check('dwell: not enough dwell', !r.armed && r.settling);
-  r = ctlDw.update(mk(-2, 0), 560); // 停留 260ms >= 250 => 解锁
-  check('dwell: sustained center unlocks', r.armed && r.event === 'recentered');
-  r = ctlDw.update(mk(20, 0), 620); // 解锁后正常触发
-  check('dwell: next move fires', r.step && r.dir === 'left');
 }
 
 // ---------- 5. 重力向量法(真实四元数) ----------
@@ -473,23 +418,23 @@ console.log('[gravity]');
   check('pure yaw keeps vertical 0', Math.abs(r.dPitch) < 1e-6, 'dPitch=' + r.dPitch);
   check('pure yaw triggers horizontal', (r.dir === 'left' || r.dir === 'right') && r.step);
 
-  r = g.update(pose0, 100); // 归位
-  check('gravity recenter unlocks', r.armed && r.dir === null);
+  let s = settle(g, pose0, 0); // 收回基准位停稳 => 自动校准解锁
+  check('gravity re-arms via auto-calib', s.r !== null && s.r.armed);
 
   // 纯抬头低头(绕设备横轴 ±20°):垂直信号 ≈ ±20,yaw 不受影响
-  r = g.update(quatToPose(qaxis(1, 0, 0, 110)), 200); // 90+20
+  r = g.update(quatToPose(qaxis(1, 0, 0, 110)), s.t + 50); // 90+20
   check('pitch magnitude ~20', Math.abs(Math.abs(r.dPitch) - 20) < 0.5, 'dPitch=' + r.dPitch);
   check('pitch triggers vertical', (r.dir === 'up' || r.dir === 'down') && r.step);
   check('pitch leaves yaw ~0', Math.abs(r.dYaw) < 1.0, 'dYaw=' + r.dYaw);
   const firstVertDir = r.dir;
 
-  g.update(pose0, 300); // 归位
-  r = g.update(quatToPose(qaxis(1, 0, 0, 70)), 400); // 90-20 反向
+  s = settle(g, pose0, s.t + 50); // 回基准位停稳
+  r = g.update(quatToPose(qaxis(1, 0, 0, 70)), s.t + 50); // 90-20 反向
   check('opposite pitch flips dir', r.step && (r.dir === 'up' || r.dir === 'down') && r.dir !== firstVertDir);
 
-  g.update(pose0, 500); // 归位
+  s = settle(g, pose0, s.t + 50); // 回基准位停稳
   // 歪头(绕设备自身 z 轴 20°,耳朵向肩膀):垂直信号应被投影剔除
-  r = g.update(quatToPose(qmul(q0, qaxis(0, 0, 1, 20))), 600);
+  r = g.update(quatToPose(qmul(q0, qaxis(0, 0, 1, 20))), s.t + 50);
   check('ear tilt gives no vertical', Math.abs(r.dPitch) < 1e-6, 'dPitch=' + r.dPitch);
 
   // 设备平放(up ≈ 设备 z):俯仰轴退化,自动回退欧拉通道

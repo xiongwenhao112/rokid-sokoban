@@ -279,10 +279,7 @@ export default {
       this.stepDir(r.dir);
     }
 
-    // 自动校准触发时在屏幕中央短暂提示;回正过程静默,不再显示引导文字
-    if (r.event === 'rescued') {
-      this.showGuide('done', '自动校准', '');
-    }
+    // 自动校准无感完成,不做任何显示(中央横幅仅用于手动校准倒计时)
 
     if (now - this.lastHudAt >= HUD_MS) {
       this.lastHudAt = now;
@@ -318,7 +315,7 @@ export default {
         if (this.data.guideDone) {
           this.setData({ guideShow: false, guideDone: false, guideText: '', guideTri: '' });
         }
-      }, 900);
+      }, 500);
     }
   },
 
@@ -445,7 +442,7 @@ export default {
     } catch (_error) {}
     this.headCtl.setPitchSign(sign);
     this.headCtl.holdUntilCenter();
-    this.enterPlay('方向校准完成 · 回到正视后开始');
+    this.enterPlay('方向校准完成 · 回到正视稍停即开始');
   },
 
   enterPlay(message) {
@@ -805,7 +802,7 @@ export default {
         <text class="panel-kicker">HEAD-CONTROLLED SOKOBAN</text>
         <text class="panel-title">推箱子</text>
         <text class="panel-line" ink:if="{{ mode === 'head' }}">转头 / 抬头低头 = 上下左右移动推箱</text>
-        <text class="panel-line" ink:if="{{ mode === 'head' }}">走一步后回正再走;不回正约 0.8 秒自动校准</text>
+        <text class="panel-line" ink:if="{{ mode === 'head' }}">走一步 → 停稳约 3 秒自动就绪 → 再走</text>
         <text class="panel-line" ink:if="{{ mode === 'head' }}">单击 重新校准 · 前滑 撤销 · 后滑 重开</text>
         <text class="panel-line" ink:if="{{ mode === 'keys' }}">前滑 前进 · 后滑 转向 · 单击 撤销</text>
         <view class="panel-divider"></view>
