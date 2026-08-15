@@ -17,16 +17,6 @@
 import wx from 'wx';
 // 官方示例用模块导入;部分宿主同时挂在全局,下面做兜底
 import { Sound as SoundModule, AudioPlayer as AudioPlayerModule } from 'audio';
-// 音频用 ESM 方式导入静态资源,由打包器解析路径(比手写 '/assets/...' 可靠)
-import moveSfx from '../../assets/sfx/move.wav';
-import pushSfx from '../../assets/sfx/push.wav';
-import goalSfx from '../../assets/sfx/goal.wav';
-import winSfx from '../../assets/sfx/win.wav';
-import blockedSfx from '../../assets/sfx/blocked.wav';
-import undoSfx from '../../assets/sfx/undo.wav';
-import calibSfx from '../../assets/sfx/calib.wav';
-import deadlockSfx from '../../assets/sfx/deadlock.wav';
-import ambientSfx from '../../assets/sfx/ambient.wav';
 import {
   LEVELS,
   parseLevel,
@@ -55,18 +45,15 @@ const CALIB_SECONDS_RECENTER = 2; // 游戏中重新校准倒计时(秒)
 const CALIB_SAMPLE_MAX = 240;     // 校准期间姿态采样上限
 const SIGN_STORE_KEY = 'sokoban.verticalSign'; // 低头校准结果的本地存储键
 const LEVEL_STORE_KEY = 'sokoban.level';       // 进度(当前关卡,1 起)的本地存储键
-// 主用 ESM 导入的资源,失败时回退到项目根绝对路径(需固件 v0.16.0+)
-const SFX_FILES = {
-  move: moveSfx || '/assets/sfx/move.wav',
-  push: pushSfx || '/assets/sfx/push.wav',
-  goal: goalSfx || '/assets/sfx/goal.wav',
-  win: winSfx || '/assets/sfx/win.wav',
-  blocked: blockedSfx || '/assets/sfx/blocked.wav',
-  undo: undoSfx || '/assets/sfx/undo.wav',
-  calib: calibSfx || '/assets/sfx/calib.wav',
-  deadlock: deadlockSfx || '/assets/sfx/deadlock.wav',
-};
-const AMBIENT_FILE = ambientSfx || '/assets/sfx/ambient.wav';
+// 音频路径:官方 Sound 示例用的是相对页面文件的路径(首选),
+// 其次才是项目根绝对路径(需固件 v0.16.0+)。逐个尝试,哪个能构造成功用哪个。
+const SFX_NAMES = ['move', 'push', 'goal', 'win', 'blocked', 'undo', 'calib', 'deadlock'];
+const PATH_PREFIXES = ['../../assets/sfx/', '/assets/sfx/', 'assets/sfx/'];
+
+function sfxCandidates(name) {
+  const file = name + '.wav';
+  return PATH_PREFIXES.map((prefix) => prefix + file);
+}
 const AMBIENT_VOLUME = 0.18;   // 氛围垫音:很轻,不盖过环境与提示音
 const SFX_VOLUME = 0.75;
 const AMBIENT_STORE_KEY = 'sokoban.ambient'; // 氛围音开关偏好
@@ -1079,17 +1066,33 @@ export default {
       this.setData({ audioStatus: '不可用' });
       return;
     }
-    const names = Object.keys(SFX_FILES);
-    let ok = 0;
-    for (let i = 0; i < names.length; i += 1) {
+    // 先用第一个音效探测哪种路径写法可用,确定后其余直接采用,避免重复抛错
+    let prefix = null;
+    for (let p = 0; p < PATH_PREFIXES.length && !prefix; p += 1) {
       try {
-        const s = new SoundCtor(SFX_FILES[names[i]]);
+        const probe = new SoundCtor(PATH_PREFIXES[p] + SFX_NAMES[0] + '.wav');
+        probe.volume = SFX_VOLUME;
+        this.sfx[SFX_NAMES[0]] = probe;
+        prefix = PATH_PREFIXES[p];
+      } catch (_error) {}
+    }
+    if (!prefix) {
+      this.setData({ audioStatus: '加载失败' });
+      return;
+    }
+    this.sfxPrefix = prefix;
+    let ok = 1;
+    for (let i = 1; i < SFX_NAMES.length; i += 1) {
+      try {
+        const s = new SoundCtor(prefix + SFX_NAMES[i] + '.wav');
         s.volume = SFX_VOLUME;
-        this.sfx[names[i]] = s;
+        this.sfx[SFX_NAMES[i]] = s;
         ok += 1;
       } catch (_error) {}
     }
-    this.setData({ audioStatus: ok === names.length ? '就绪' : ok > 0 ? '部分就绪' : '加载失败' });
+    this.setData({
+      audioStatus: ok === SFX_NAMES.length ? '就绪' : '部分就绪 ' + ok + '/' + SFX_NAMES.length,
+    });
   },
 
   // ---------- 氛围垫音(低音量循环,营造仪表舱氛围;可语音开关) ----------
@@ -1108,7 +1111,8 @@ export default {
     }
     try {
       const player = new AudioPlayerCtor();
-      player.src = AMBIENT_FILE;
+      // 用 initSfx 探测出的可用前缀,没探测到就退回官方示例的相对路径写法
+      player.src = (this.sfxPrefix || PATH_PREFIXES[0]) + 'ambient.wav';
       player.loop = true;
       player.volume = AMBIENT_VOLUME;
       this.ambient = player;

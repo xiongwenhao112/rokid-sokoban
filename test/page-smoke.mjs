@@ -20,10 +20,14 @@ function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
 }
 
-// Sound 存根:记录音效播放
+// Sound 存根:记录音效播放。__soundAcceptPrefix 可模拟真机只接受某种路径写法
 const sfxPlays = [];
+globalThis.__soundAcceptPrefix = null;
 globalThis.Sound = class {
   constructor(src) {
+    if (globalThis.__soundAcceptPrefix && String(src).indexOf(globalThis.__soundAcceptPrefix) !== 0) {
+      throw new Error('unsupported path: ' + src);
+    }
     this.src = src;
     this.volume = 1;
   }
@@ -200,6 +204,29 @@ page.onKeyUp(key('Enter'));
 check('undo after moves', page.data.statusText === '已撤销一步' && page.data.movesText !== movesBefore);
 check('undo sfx played', sfxPlays.some((p) => p.indexOf('undo.wav') >= 0));
 check('audio status reported', page.data.audioStatus === '就绪');
+check('sfx uses official relative path first', page.sfxPrefix === '../../assets/sfx/');
+
+// 路径回退:宿主只认根绝对路径时应自动切换过去
+globalThis.__soundAcceptPrefix = '/assets/sfx/';
+page.sfx = null;
+page.sfxPrefix = null;
+page.initSfx();
+check(
+  'sfx falls back to absolute path',
+  page.data.audioStatus === '就绪' && page.sfxPrefix === '/assets/sfx/'
+);
+
+// 全部写法都不被接受时,如实显示加载失败
+globalThis.__soundAcceptPrefix = 'file:///nope/';
+page.sfx = null;
+page.sfxPrefix = null;
+page.initSfx();
+check('sfx reports failure when no path works', page.data.audioStatus === '加载失败');
+
+globalThis.__soundAcceptPrefix = null;
+page.sfx = null;
+page.sfxPrefix = null;
+page.initSfx();
 
 // 氛围音:随进入游戏自动播放,可语音开关并持久化
 check('ambient starts with game', ambientLog.includes('play'));
