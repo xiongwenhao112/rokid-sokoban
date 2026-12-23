@@ -16,6 +16,7 @@ import {
   quatToPose,
   wrapDeg,
   createHeadController,
+  createStillnessTracker,
   averageEuler,
 } from '../lib/headctl.js';
 
@@ -38,7 +39,7 @@ function stateKey(player, boxes) {
   return player.x + ',' + player.y + '|' + parts.join(';');
 }
 
-function solve(rows, maxNodes = 600000) {
+function solve(rows, maxNodes = 1200000) {
   const start = parseLevel(rows);
   if (isWin(start)) {
     return { solvable: true, pushes: 0, moves: 0 };
@@ -81,7 +82,7 @@ function solve(rows, maxNodes = 600000) {
 
 // ---------- 1. 关卡可解性 ----------
 console.log('[levels]');
-check('10 levels defined', LEVELS.length === 10, 'count=' + LEVELS.length);
+check('15 levels defined', LEVELS.length === 15, 'count=' + LEVELS.length);
 const allPushes = [];
 for (const level of LEVELS) {
   const t0 = Date.now();
@@ -93,14 +94,20 @@ for (const level of LEVELS) {
   );
   if (r.solvable) {
     allPushes.push(r.pushes);
+    // 选关页会把 optimal 当作"最优 N 推"展示给玩家,必须与求解器一致
+    check(
+      'level ' + level.name + ' optimal matches solver',
+      level.optimal === r.pushes,
+      'declared=' + level.optimal + ' solver=' + r.pushes
+    );
     console.log(
       '       moves=' + r.moves + ' pushes=' + r.pushes + ' (' + (Date.now() - t0) + 'ms)'
     );
   }
 }
 check(
-  'all 10 levels increase in push difficulty',
-  allPushes.length === 10 && allPushes.every((count, index) => index === 0 || count > allPushes[index - 1]),
+  'all 15 levels increase in push difficulty',
+  allPushes.length === 15 && allPushes.every((count, index) => index === 0 || count > allPushes[index - 1]),
   'pushes=' + allPushes.join(',')
 );
 
@@ -228,6 +235,7 @@ const TUNE = {
   pitchSign: 1,
   driftAdaptRate: 0,
   rescueAfterMs: 500,
+  recenterMs: 250,
   stableMotionDeg: 0.4,
 };
 
@@ -392,6 +400,97 @@ console.log('[headctl]');
   check('drift adapts baseline in neutral', Math.abs(r.dYaw) < 1.5, 'dYaw=' + r.dYaw);
   r = ctlDr.update(mk(26, 0), 400); // 相对吸收后的基准 +20 => left
   check('adapted baseline still triggers', r.dir === 'left' && r.step);
+
+  // —— 快速解锁通道:收回中立区只需停稳 recenterMs;中立区外仍需完整 rescueAfterMs ——
+  // 同一输入序列(触发 -> 一帧收回原位 -> 保持不动)在两套参数下对比解锁时刻
+  const seqRescueAt = (tuning) => {
+    const c = createHeadController(Object.assign({}, TUNE, tuning));
+    c.calibrate(mk(0, 0));
+    c.update(mk(20, 0), 0); // 触发并锁定
+    for (let t = 50; t <= 4000; t += 50) {
+      if (c.update(mk(0, 0), t).event === 'rescued') {
+        return t;
+      }
+    }
+    return null;
+  };
+  const tFast = seqRescueAt({ recenterMs: 250 });
+  const tNoFast = seqRescueAt({ recenterMs: 0 });
+  check('recenter fast path unlocks sooner', tFast !== null && tNoFast !== null && tFast < tNoFast, tFast + ' vs ' + tNoFast);
+  check('recenterMs=0 keeps full rescue wait', tNoFast !== null && tNoFast >= 500, 't=' + tNoFast);
+
+  // 中立区外(把 rescueAfterMs 拉到不可及)不允许走快速通道
+  const ctlOut = createHeadController(Object.assign({}, TUNE, { rescueAfterMs: 60000, recenterMs: 250 }));
+  ctlOut.calibrate(mk(0, 0));
+  ctlOut.update(mk(20, 0), 0); // 触发并锁定,之后停在 +20°(中立区外)不动
+  let outRescued = false;
+  for (let t = 50; t <= 3000; t += 50) {
+    if (ctlOut.update(mk(20, 0), t).event === 'rescued') {
+      outRescued = true;
+    }
+  }
+  check('fast path only inside neutral zone', !outRescued);
+  // 同参数、同时长,收回中立区则解锁(证明上面不是被 60s 挡住的假阴性)
+  const ctlIn = createHeadController(Object.assign({}, TUNE, { rescueAfterMs: 60000, recenterMs: 250 }));
+  ctlIn.calibrate(mk(0, 0));
+  ctlIn.update(mk(20, 0), 0);
+  let inRescuedAt = null;
+  for (let t = 50; t <= 3000 && inRescuedAt === null; t += 50) {
+    if (ctlIn.update(mk(0, 0), t).event === 'rescued') {
+      inRescuedAt = t;
+    }
+  }
+  check('fast path works with huge rescueAfterMs', inRescuedAt !== null, 't=' + inRescuedAt);
+
+  // 快速解锁同样是定零:解锁后当前姿态就是新零点
+  const rIn = ctlIn.update(mk(0, 0), 3050);
+  check('fast unlock zeroes at current pose', rIn.armed && Math.abs(rIn.dYaw) < 1e-9 && !rIn.step);
+  const rIn2 = ctlIn.update(mk(20, 0), 3100); // 相对新零点 +20 => left
+  check('next step fires from fast-unlock zero', rIn2.step && rIn2.dir === 'left');
+}
+
+// ---------- 4b. 停稳观测器(自适应定零) ----------
+console.log('[stillness]');
+{
+  const mk = (yaw, pitch) => ({ roll: 0, pitch, yaw });
+
+  // 连续停稳满 stableMs 且样本足够 => 提前完成,基准为稳定段平均
+  const tr = createStillnessTracker({ stableMs: 500, minSamples: 6, motionDeg: 0.4 });
+  let done = null;
+  for (let i = 0; i <= 20 && !done; i += 1) {
+    const st = tr.push(mk(10, 5), i * 50);
+    if (st.stable) {
+      done = { t: i * 50, baseline: st.baseline };
+    }
+  }
+  check('tracker finishes right at stableMs', done !== null && done.t === 500, done ? 't=' + done.t : 'never');
+  check(
+    'tracker baseline is the held pose',
+    done !== null && Math.abs(done.baseline.yaw - 10) < 1e-9 && Math.abs(done.baseline.pitch - 5) < 1e-9
+  );
+
+  // 中途大动作重置计时,且基准只取动作之后的稳定段(不混入之前的姿态)
+  const tr2 = createStillnessTracker({ stableMs: 500, minSamples: 6, motionDeg: 0.4 });
+  for (let i = 0; i <= 8; i += 1) {
+    tr2.push(mk(0, 0), i * 50); // 先在 0° 停 400ms(不满 stableMs)
+  }
+  check('motion resets tracker', tr2.push(mk(15, 0), 450).stable === false);
+  let done2 = null;
+  for (let t = 500; t <= 2500 && !done2; t += 50) {
+    const st = tr2.push(mk(15, 0), t);
+    if (st.stable) {
+      done2 = { t, baseline: st.baseline };
+    }
+  }
+  check('tracker restarts timing after motion', done2 !== null && done2.t - 450 >= 500, done2 ? 't=' + done2.t : 'never');
+  check('baseline excludes pre-motion samples', done2 !== null && Math.abs(done2.baseline.yaw - 15) < 1e-9);
+
+  // 时长够但样本太少不提前完成;垃圾输入不计入
+  const tr3 = createStillnessTracker({ stableMs: 100, minSamples: 6, motionDeg: 0.4 });
+  const a = tr3.push(mk(0, 0), 0);
+  const b = tr3.push(mk(0, 0), 200);
+  check('tracker waits for minSamples', !a.stable && !b.stable);
+  check('tracker ignores garbage pose', tr3.push(null, 300).stable === false && tr3.push({}, 350).stable === false);
 }
 
 // ---------- 5. 重力向量法(真实四元数) ----------

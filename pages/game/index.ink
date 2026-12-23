@@ -16,7 +16,7 @@
 <script setup>
 import wx from 'wx';
 // 官方示例用模块导入;部分宿主同时挂在全局,下面做兜底
-import { Sound as SoundModule, AudioPlayer as AudioPlayerModule } from 'audio';
+import { Sound as SoundModule } from 'audio';
 import {
   LEVELS,
   parseLevel,
@@ -30,8 +30,10 @@ import {
 import {
   quatToPose,
   createHeadController,
+  createStillnessTracker,
   averageEuler,
   DIR_DELTA,
+  HEAD_TUNING,
 } from '../../lib/headctl.js';
 
 const BOARD_MAX_W = 318;  // 480 - 左右安全边距 - 左侧玩法栏(118) - 间距
@@ -40,10 +42,12 @@ const MAX_CELL = 34;
 const SENSOR_HZ = 60;
 const HUD_MS = 150;
 const UNDO_LIMIT = 200;
-const CALIB_SECONDS_START = 3;    // 开局校准倒计时(秒)
-const CALIB_SECONDS_RECENTER = 2; // 游戏中重新校准倒计时(秒)
-const CALIB_SAMPLE_MAX = 240;     // 校准期间姿态采样上限
-const SIGN_STORE_KEY = 'sokoban.verticalSign'; // 低头校准结果的本地存储键
+const CALIB_MAX_SECONDS_START = 3;    // 开局定零兜底上限(秒):姿态一直不停稳才会等这么久
+const CALIB_MAX_SECONDS_RECENTER = 2; // 游戏中重新定零兜底上限(秒)
+const CALIB_STABLE_MS = 500;          // 停稳即完成:姿态连续停稳该时长就提前定零开玩
+const CALIB_MIN_SAMPLES = 6;          // 提前完成所需的最少稳定采样数(防低采样率误判)
+const CALIB_SAMPLE_MAX = 240;         // 校准期间姿态采样上限(兜底路径求平均用)
+const SIGN_STORE_KEY = 'sokoban.verticalSign'; // 上下方向符号(开局后滑可翻转)
 const LEVEL_STORE_KEY = 'sokoban.level';       // 进度(当前关卡,1 起)的本地存储键
 const UNLOCK_STORE_KEY = 'sokoban.unlocked';   // 已解锁到第几关(1 起,第 1 关始终解锁)
 const BEST_STORE_KEY = 'sokoban.best';         // 每关最佳步数 { "1": {m,p} }
@@ -61,7 +65,7 @@ const SFX_ENABLED = {
   win: true,       // 过关
   blocked: true,   // 撞墙:告诉用户是墙挡着,不是头控没识别
   undo: false,     // 撤销
-  calib: false,    // 校准完成(已有居中提示)
+  calib: false,    // 定零完成(就绪点已经表达了)
   deadlock: true,  // 死锁警示:此时本关已无解,必须让用户知道
   key: true,       // 镜腿按键反馈(复用 move 音,兼作交互门诊断)
 };
@@ -71,17 +75,10 @@ function sfxCandidates(name) {
   const file = name + '.wav';
   return PATH_PREFIXES.map((prefix) => prefix + file);
 }
-const AMBIENT_VOLUME = 0.3;    // 氛围垫音:轻,但要能听见
 const SFX_VOLUME = 1;          // 眼镜扬声器小、离耳远,音效走满量程
-const AMBIENT_STORE_KEY = 'sokoban.ambient'; // 氛围音开关偏好
 
 // 构造器:优先模块导出,回退到全局注册
 const SoundCtor = SoundModule || (typeof Sound !== 'undefined' ? Sound : null);
-const AudioPlayerCtor =
-  AudioPlayerModule || (typeof AudioPlayer !== 'undefined' ? AudioPlayer : null);
-const PROBE_TRIGGER_DEG = 10;     // 低头校准:视为"低头"的偏角
-const PROBE_FRAMES = 3;           // 低头校准:连续满足帧数
-const PROBE_TIMEOUT_MS = 6000;    // 低头校准:超时后用默认方向
 const KEY_ORDER = ['up', 'right', 'down', 'left'];
 
 const DIR_LABEL = {
@@ -98,7 +95,7 @@ const DIR_CN = {
   right: '右',
 };
 
-// 中文数字 → 阿拉伯数字(1–10),用于"玩第三关"这类语音指令
+// 中文数字 → 阿拉伯数字(1–15),用于"玩第三关"这类语音指令
 const CN_NUM = { 一: 1, 二: 2, 两: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9, 十: 10 };
 
 function parseLevelNumber(text) {
@@ -154,7 +151,7 @@ function formatDelta(value) {
 
 export default {
   data: {
-    phase: 'boot',          // boot | calib | probe | play | win | clear
+    phase: 'boot',          // boot | calib | play | select | win | clear
     mode: 'head',           // head | keys
     levelIndex: 0,
     levelName: '',
@@ -183,11 +180,6 @@ export default {
     voiceStatus: '未开启',
     voiceText: '',
     voiceDir: '',
-    guideShow: false,       // 居中提示是否可见(JS 计算,模板零逻辑)
-    guideDone: false,       // done 态(校准完成等,短暂显示)
-    guideBig: false,        // 大号模式:校准倒计时的大数字
-    guideText: '',          // 主文本(大号模式下是倒计时数字)
-    guideSub: '',           // 副文本(如"请目视前方")
     winMoves: '000',
     winPushes: '000',
     levelCards: [],         // 选关页卡片
@@ -199,14 +191,9 @@ export default {
   onLoad(query) {
     // 防御:页面重载时清掉可能残留的定时器,避免孤儿回调改动新一局的状态
     this.cancelCalibration();
-    this.cancelProbe();
     if (this.winTimer) {
       clearTimeout(this.winTimer);
       this.winTimer = null;
-    }
-    if (this.guideTimer) {
-      clearTimeout(this.guideTimer);
-      this.guideTimer = null;
     }
     this.game = null;
     this.undoStack = [];
@@ -215,10 +202,8 @@ export default {
     this.lastHudAt = 0;
     this.winTimer = null;
     this.calibTimer = null;
+    this.calibTracker = null;
     this.calibSamples = [];
-    this.probeTimer = null;
-    this.probeHits = 0;
-    this.guideTimer = null;
     this.voiceRestartTimer = null;
     this.voiceWanted = false;
     this.voiceStarting = false;
@@ -228,10 +213,9 @@ export default {
     this.pageVisible = true;
     this.hostFocused = true;
     this.initSfx();
-    this.initAmbient();
     const voiceReady = this.setupVoice();
 
-    // 读取已学习的上下方向(首次"低头校准"的结果)
+    // 读取上下方向符号(开局后滑翻转后落盘)
     let storedSign = 0;
     try {
       const v = wx.getStorageSync(SIGN_STORE_KEY);
@@ -257,6 +241,13 @@ export default {
         this.best = b;
       }
     } catch (_error) {}
+    // 老存档可能只有关卡进度、没有解锁记录(解锁键是后加的):
+    // 用通关记录把解锁进度补齐,否则选关页会把已玩到的关卡显示成"锁着"
+    for (let i = 0; i < LEVELS.length; i += 1) {
+      if (this.best[String(i + 1)] && i + 2 > this.unlocked) {
+        this.unlocked = Math.min(LEVELS.length, i + 2);
+      }
+    }
 
     let startLevel = 0;
     let fromQuery = false;
@@ -288,15 +279,14 @@ export default {
       voiceDir: '',
       statusText: '',
     });
-    // 零点击进入:棋盘立即可见,校准用居中倒计时,不再挡一层开始页
+    // 零点击进入:棋盘立即可见,定零期间就绪点灭着,不挡任何提示层
     this.beginSession();
-    this.playAmbient();
   },
 
   // 进入一局:头控模式先做开局校准,按键模式直接开玩
   beginSession() {
     if (this.data.mode === 'head') {
-      this.beginCalibration(CALIB_SECONDS_START);
+      this.beginCalibration(CALIB_MAX_SECONDS_START);
     } else {
       this.enterPlay();
     }
@@ -314,19 +304,15 @@ export default {
       this.beginSession();
     }
     this.startVoiceRecognition();
-    this.playAmbient();
   },
 
   onHide() {
     this.pageVisible = false;
     this.stopSensor();
     this.pauseVoiceRecognition();
-    this.pauseAmbient();
-    if (this.data.phase === 'calib' || this.data.phase === 'probe') {
-      // 校准被打断:回到前台时重新校准,不再退回开始页
+    if (this.data.phase === 'calib') {
+      // 定零被打断:回到前台时重做
       this.cancelCalibration();
-      this.cancelProbe();
-      this.showGuide('', '', '');
       this.needRestartSession = true;
     }
   },
@@ -336,27 +322,19 @@ export default {
       clearTimeout(this.winTimer);
       this.winTimer = null;
     }
-    if (this.guideTimer) {
-      clearTimeout(this.guideTimer);
-      this.guideTimer = null;
-    }
     this.cancelCalibration();
-    this.cancelProbe();
     this.disposeSensor();
     this.disposeVoice();
     this.disposeSfx();
-    this.disposeAmbient();
   },
 
   // 宿主焦点:失焦暂停头控,回焦后由自动校准重新定零
   onHostBlur() {
     this.hostFocused = false;
     this.pauseVoiceRecognition();
-    if (this.data.phase === 'calib' || this.data.phase === 'probe') {
-      // 校准被打断:回焦后重新校准
+    if (this.data.phase === 'calib') {
+      // 定零被打断:回焦后重做
       this.cancelCalibration();
-      this.cancelProbe();
-      this.showGuide('', '', '');
       this.needRestartSession = true;
     } else if (this.data.phase === 'play' && this.data.mode === 'head') {
       this.headCtl.holdUntilCenter();
@@ -387,9 +365,8 @@ export default {
       sensor.addEventListener('error', () => {
         this.stopSensor();
         this.sensor = null;
-        const wasBusy = this.data.phase === 'calib' || this.data.phase === 'probe';
+        const wasBusy = this.data.phase === 'calib';
         this.cancelCalibration();
-        this.cancelProbe();
         this.setData({
           mode: 'keys',
           statusText: '姿态传感器出错,已切换按键模式',
@@ -650,41 +627,40 @@ export default {
     // 选关:打开列表 / 直接玩第几关 / 从选关返回
     if (/(选关|关卡列表|选择关卡|关卡选择|所有关卡)/.test(normalized)) {
       this.setData({ voiceText: transcript.slice(-16), voiceDir: 'SELECT', voiceStatus: '打开选关' });
-      this.openSelect();
+      // 已经在选关页时不要重开,否则光标会被拉回当前关
+      if (this.data.phase !== 'select') {
+        this.openSelect();
+      }
       return;
     }
+    const inSelect = this.data.phase === 'select';
+    // 选关页里只认头控:语音不参与选关,避免识别错一句就跳到别的关。
+    // 唯一保留的是「返回」——否则没有退出选关页的兜底手段。
+    if (inSelect) {
+      if (/(返回|取消|退出选关|不选了)/.test(normalized)) {
+        this.setData({ voiceText: transcript.slice(-16), voiceDir: 'BACK', voiceStatus: '返回游戏' });
+        this.beginSession();
+        return;
+      }
+      this.setData({ voiceText: transcript.slice(-16), voiceDir: '', voiceStatus: '选关请摇头' });
+      return;
+    }
+    // 游戏中说「第 N 关」直接跳关(未解锁则拦截)
     if (/(第.{1,3}关|玩.{0,2}第?.{1,3}关|进入.{0,2}关)/.test(normalized)) {
       const n = parseLevelNumber(normalized);
       if (n && n >= 1 && n <= LEVELS.length) {
         this.setData({ voiceText: transcript.slice(-16), voiceDir: 'LEVEL', voiceStatus: '第 ' + n + ' 关' });
         if (n > this.unlocked) {
           this.playSfx('blocked');
-          this.setData({ voiceStatus: '第 ' + n + ' 关未解锁' });
-          if (this.data.phase === 'select') {
-            this.refreshSelectCursor(n - 1);
-          }
+          this.setData({
+            voiceStatus: '第 ' + n + ' 关未解锁',
+            statusText: '第 ' + n + ' 关还锁着 · 说「选择关卡」看进度',
+          });
           return;
         }
         this.confirmSelect(n - 1);
         return;
       }
-    }
-    if (this.data.phase === 'select' && /(返回|取消|退出选关|不选了)/.test(normalized)) {
-      this.setData({ voiceText: transcript.slice(-16), voiceDir: 'BACK', voiceStatus: '返回游戏' });
-      this.beginSession();
-      return;
-    }
-
-    // 氛围音开关
-    if (/(关闭音乐|关音乐|静音|关掉音乐|关闭背景音)/.test(normalized)) {
-      this.setAmbient(false);
-      this.setData({ voiceText: transcript.slice(-16), voiceDir: 'MUTE', voiceStatus: '已关闭氛围音' });
-      return;
-    }
-    if (/(打开音乐|开音乐|取消静音|恢复音乐|打开背景音)/.test(normalized)) {
-      this.setAmbient(true);
-      this.setData({ voiceText: transcript.slice(-16), voiceDir: 'UNMUTE', voiceStatus: '已开启氛围音' });
-      return;
     }
     if (/(撤销|后退|回退|悔一步)/.test(normalized) && this.data.phase === 'play') {
       this.setData({ voiceText: transcript.slice(-16), voiceDir: 'UNDO', voiceStatus: '撤销一步' });
@@ -721,11 +697,11 @@ export default {
       if (this.calibSamples.length < CALIB_SAMPLE_MAX) {
         this.calibSamples.push(pose);
       }
-      return;
-    }
-
-    if (this.data.phase === 'probe') {
-      this.probeDetect(this.headCtl.verticalRaw(pose));
+      // 停稳即完成:头一稳就用稳定段平均姿态定零开玩,不等满兜底倒计时
+      const st = this.calibTracker ? this.calibTracker.push(pose, Date.now()) : null;
+      if (st && st.stable) {
+        this.finishCalibration(st.baseline);
+      }
       return;
     }
 
@@ -745,14 +721,8 @@ export default {
       }
     }
 
-    // 顶部状态:锁定等待期常显「等待校准」;校准完成切换为解锁提示
-    if (r.event === 'rescued') {
-      this.showGuide('done', '已重新校准 · 可以推了', '');
-    } else if (!r.armed) {
-      this.showGuide('need', '等待校准', '');
-    }
-
-    // 就绪点即时同步:解锁亮 / 锁定灭
+    // 全部状态只靠顶部那颗就绪点表达:亮 = 可以走,灭 = 不能走
+    // (不再弹任何居中的校准提示,棋盘全程不被遮挡)
     if (this.data.headReady !== r.armed) {
       this.setData({ headReady: r.armed });
     }
@@ -768,151 +738,49 @@ export default {
     }
   },
 
-  // 顶部提示横幅:need = 常显(手动校准倒计时);done = 完成确认(0.9 秒后消失)
-  // 横幅节点常驻渲染,这里只切换数据;kind 为 '' 表示隐藏
-  // 居中提示:kind='need' 常显 / 'done' 显示 0.9 秒 / '' 隐藏
-  // big=true 用大号字(校准倒计时的数字),sub 是下方小字说明
-  showGuide(kind, text, sub, big) {
-    if (this.guideTimer) {
-      clearTimeout(this.guideTimer);
-      this.guideTimer = null;
-    }
-    const show = kind !== '';
-    const done = kind === 'done';
-    const subText = sub || '';
-    const isBig = !!big;
-    if (
-      this.data.guideShow !== show ||
-      this.data.guideDone !== done ||
-      this.data.guideText !== text ||
-      this.data.guideSub !== subText ||
-      this.data.guideBig !== isBig
-    ) {
-      this.setData({
-        guideShow: show,
-        guideDone: done,
-        guideText: text,
-        guideSub: subText,
-        guideBig: isBig,
-      });
-    }
-    if (done) {
-      this.guideTimer = setTimeout(() => {
-        this.guideTimer = null;
-        if (this.data.guideDone) {
-          this.setData({ guideShow: false, guideDone: false, guideText: '', guideSub: '', guideBig: false });
-        }
-      }, 900);
-    }
-  },
-
-  // 带倒计时的校准:提示目视前方,期间持续采样,结束时用平均姿态做基准
-  // useBanner: true = 顶部横幅倒计时(游戏中重校准 / 每关开局),不弹面板;
-  //            false = 在玩法介绍面板内倒计时(首次进入游戏)
-  // 校准全程用顶部横幅倒计时,棋盘保持可见,不再弹面板遮挡
+  // 定零:期间持续采样,姿态连续停稳约半秒就用稳定段平均姿态提前完成;
+  // 一直不停稳才会等到 seconds 兜底上限,此时用全程平均姿态定零。
+  // 全程不出任何文字提示——就绪点灭着就代表"现在不能走"。
   beginCalibration(seconds) {
     this.cancelCalibration();
-    this.showGuide('', '', '');
     this.calibSamples = [];
-    this.calibRemaining = seconds;
-    this.setData({ phase: 'calib', headDir: '' });
-    this.showGuide('need', String(seconds), '请目视前方,保持不动', true);
-    this.calibTimer = setInterval(() => {
-      this.calibRemaining -= 1;
-      if (this.calibRemaining >= 1) {
-        this.showGuide('need', String(this.calibRemaining), '请目视前方,保持不动', true);
-      } else {
-        this.finishCalibration();
-      }
-    }, 1000);
+    this.calibTracker = createStillnessTracker({
+      stableMs: CALIB_STABLE_MS,
+      minSamples: CALIB_MIN_SAMPLES,
+    });
+    // 定零期间就绪点灭:此时不能走,屏幕上不出任何文字提示
+    this.setData({ phase: 'calib', headDir: '', headReady: false });
+    this.calibTimer = setTimeout(() => {
+      this.finishCalibration();
+    }, seconds * 1000);
   },
 
   cancelCalibration() {
     if (this.calibTimer) {
-      clearInterval(this.calibTimer);
+      clearTimeout(this.calibTimer);
       this.calibTimer = null;
     }
+    this.calibTracker = null;
   },
 
-  finishCalibration() {
+  // baseline 由停稳观测器给出(提前完成);兜底超时路径不带参,用全程平均
+  finishCalibration(baseline) {
     this.cancelCalibration();
-    const baseline = averageEuler(this.calibSamples) || this.lastPose;
-    if (baseline) {
-      this.headCtl.calibrate(baseline);
+    const base = baseline || averageEuler(this.calibSamples) || this.lastPose;
+    if (base) {
+      this.headCtl.calibrate(base);
     } else {
       // 一帧姿态都没到:先复位,进入游戏后首帧自动校准
       this.headCtl.reset();
     }
     this.calibSamples = [];
-
-    // 首次使用(或用户说"方向反了")且未学过上下方向:先做一次低头校准
-    if (this.data.mode === 'head' && !this.storedSign && baseline) {
-      this.beginProbe();
-      return;
-    }
     this.enterPlay();
-    this.playSfx('calib');
-    this.showGuide('done', '校准完成', '');
-  },
-
-  // ---------- 低头校准(一次性自动确定上下方向) ----------
-
-  beginProbe() {
-    this.cancelProbe();
-    this.showGuide('', '', '');
-    this.probeHits = 0;
-    this.setData({
-      phase: 'probe',
-      statusText: '首次使用:确认上下方向,只做一次',
-    });
-    this.showGuide('need', '请低头看向地面', '确认上下方向,只需一次');
-    this.probeTimer = setTimeout(() => {
-      this.probeTimer = null;
-      if (this.data.phase !== 'probe') {
-        return;
-      }
-      this.headCtl.holdUntilCenter();
-      this.enterPlay('未检测到低头,使用默认上下方向;说「方向反了」可重测');
-    }, PROBE_TIMEOUT_MS);
-  },
-
-  cancelProbe() {
-    if (this.probeTimer) {
-      clearTimeout(this.probeTimer);
-      this.probeTimer = null;
-    }
-  },
-
-  // v 为未应用符号的垂直原始偏角;用户此刻在"低头",据此确定方向符号
-  probeDetect(v) {
-    if (this.data.phase !== 'probe') {
-      return;
-    }
-    if (Math.abs(v) >= PROBE_TRIGGER_DEG) {
-      this.probeHits += 1;
-    } else {
-      this.probeHits = 0;
-    }
-    if (this.probeHits < PROBE_FRAMES) {
-      return;
-    }
-
-    // 低头时原始信号为 v,希望映射为 down(负值),故符号取 -sign(v)
-    const sign = v > 0 ? -1 : 1;
-    this.cancelProbe();
-    this.storedSign = sign;
-    try {
-      wx.setStorageSync(SIGN_STORE_KEY, sign);
-    } catch (_error) {}
-    this.headCtl.setPitchSign(sign);
-    this.headCtl.holdUntilCenter();
-    this.enterPlay('方向校准完成 · 回到正视稍停即开始');
   },
 
   enterPlay(message) {
-    this.showGuide('', '', '');
     this.voiceWanted = !!this.voice;
     this.setData({
+      headReady: true,
       phase: 'play',
       // 底部只显示临时反馈(撤销/重置/BLOCKED 等),玩法说明常驻左栏,不重复
       statusText: message || '',
@@ -941,6 +809,20 @@ export default {
     }
   },
 
+  // 正在玩的关卡一定是已解锁的。老存档只存了关卡进度、没有解锁记录时靠这里兜底,
+  // 否则会出现"人在第 4 关、选关页却说第 4 关没解锁"的矛盾。
+  ensureUnlocked(no) {
+    const cur = Number.isFinite(this.unlocked) ? this.unlocked : 1;
+    const n = Math.max(1, Math.min(LEVELS.length, Math.floor(no)));
+    this.unlocked = Math.max(cur, n);
+    if (this.unlocked === cur) {
+      return;
+    }
+    try {
+      wx.setStorageSync(UNLOCK_STORE_KEY, this.unlocked);
+    } catch (_error) {}
+  },
+
   buildLevelCards() {
     const cards = [];
     for (let i = 0; i < LEVELS.length; i += 1) {
@@ -961,21 +843,25 @@ export default {
   selectInfoText(index) {
     const level = LEVELS[index];
     const record = this.best[String(index + 1)];
+    const head = '第 ' + (index + 1) + ' 关';
     if (index + 1 > this.unlocked) {
-      return '第 ' + (index + 1) + ' 关未解锁 · 通关上一关即可开启';
+      return head + '未解锁 · 通关第 ' + this.unlocked + ' 关后开启';
     }
     if (record) {
-      return '第 ' + (index + 1) + ' 关 · 最佳 ' + record.m + ' 步 ' + record.p + ' 推 · 最优 ' + level.optimal + ' 推';
+      return head + ' · 最佳 ' + record.m + ' 步 ' + record.p + ' 推 · 最优 ' + level.optimal + ' 推 · 单击进入';
     }
-    return '第 ' + (index + 1) + ' 关 · 未通关 · 最优 ' + level.optimal + ' 推';
+    return head + ' · 未通关 · 最优 ' + level.optimal + ' 推 · 单击进入';
   },
 
   openSelect() {
     this.cancelCalibration();
-    this.cancelProbe();
-    this.showGuide('', '', '');
+    // 进选关页立刻以当前姿态定零并解锁,摇头马上就能选(不必先等一次自动校准)
+    if (this.headCtl && this.lastPose && this.data.mode === 'head') {
+      this.headCtl.calibrate(this.lastPose);
+      this.setData({ headReady: true });
+    }
     // 默认光标落在当前关;若当前关未解锁则落在最后解锁的一关
-    const start = Math.min(this.data.levelIndex, this.unlocked - 1);
+    const start = Math.max(0, Math.min(this.data.levelIndex, this.unlocked - 1, LEVELS.length - 1));
     let cleared = 0;
     for (let i = 0; i < LEVELS.length; i += 1) {
       if (this.best[String(i + 1)]) {
@@ -1007,14 +893,21 @@ export default {
       return;
     }
     const total = LEVELS.length;
-    let i = this.data.selectIndex;
+    const cur = this.data.selectIndex;
+    let i = cur;
+    // 不做首尾循环:第 1 关再向左就停住,免得一步跳到最后一关让人以为选错了
     if (dir === 'left') {
-      i = (i - 1 + total) % total;
+      i = cur - 1;
     } else if (dir === 'right') {
-      i = (i + 1) % total;
-    } else if (dir === 'up' || dir === 'down') {
-      // 两行之间换行
-      i = (i + SELECT_COLS) % total;
+      i = cur + 1;
+    } else if (dir === 'up') {
+      i = cur - SELECT_COLS;
+    } else if (dir === 'down') {
+      i = cur + SELECT_COLS;
+    }
+    if (i === cur || i < 0 || i >= total) {
+      this.playSfx('blocked');
+      return;
     }
     this.playSfx('key');
     this.refreshSelectCursor(i);
@@ -1024,7 +917,7 @@ export default {
     const target = typeof index === 'number' ? index : this.data.selectIndex;
     if (target + 1 > this.unlocked) {
       this.playSfx('blocked');
-      this.setData({ selectInfo: '第 ' + (target + 1) + ' 关还锁着 · 先通关上一关' });
+      this.setData({ selectInfo: '第 ' + (target + 1) + ' 关还锁着 · 先通关第 ' + this.unlocked + ' 关' });
       return;
     }
     this.loadLevel(target);
@@ -1039,10 +932,11 @@ export default {
     this.game = game;
     this.undoStack = [];
 
-    // 进度保存:记录当前进行到的关卡
+    // 进度保存:记录当前进行到的关卡(当前关同时视为已解锁)
     try {
       wx.setStorageSync(LEVEL_STORE_KEY, index + 1);
     } catch (_error) {}
+    this.ensureUnlocked(index + 1);
 
     const cell = Math.min(
       MAX_CELL,
@@ -1193,7 +1087,6 @@ export default {
     const isLast = this.data.levelIndex + 1 >= LEVELS.length;
     this.recordClear(this.data.levelIndex, game.moves, game.pushes);
     this.stopVoiceRecognition();
-    this.showGuide('', '', '');
     this.setData({
       phase: isLast ? 'clear' : 'win',
       winMoves: pad3(game.moves),
@@ -1232,7 +1125,7 @@ export default {
     this.stopVoiceRecognition();
     this.loadLevel(0);
     if (this.data.mode === 'head') {
-      this.beginCalibration(CALIB_SECONDS_START);
+      this.beginCalibration(CALIB_MAX_SECONDS_START);
     } else {
       this.enterPlay('重新游戏 · 第 1 关');
     }
@@ -1245,9 +1138,9 @@ export default {
     } else {
       this.loadLevel(next);
     }
-    // 每关开局重新校准:顶部横幅倒计时,目视前方重定零点(按键模式无需校准)
+    // 每关开局重新定零(按键模式不需要;停稳即完成,通常半秒出头)
     if (this.data.mode === 'head') {
-      this.beginCalibration(CALIB_SECONDS_START);
+      this.beginCalibration(CALIB_MAX_SECONDS_START);
     } else {
       this.enterPlay();
     }
@@ -1303,73 +1196,6 @@ export default {
     });
   },
 
-  // ---------- 氛围垫音(低音量循环,营造仪表舱氛围;可语音开关) ----------
-
-  initAmbient() {
-    let on = true;
-    try {
-      const saved = wx.getStorageSync(AMBIENT_STORE_KEY);
-      if (saved === 0 || saved === false) {
-        on = false;
-      }
-    } catch (_error) {}
-    this.ambientOn = on;
-    if (!AudioPlayerCtor) {
-      return;
-    }
-    try {
-      const player = new AudioPlayerCtor();
-      // 用 initSfx 探测出的可用前缀,没探测到就退回官方示例的相对路径写法
-      player.src = (this.sfxPrefix || PATH_PREFIXES[0]) + 'ambient.wav';
-      player.loop = true;
-      player.volume = AMBIENT_VOLUME;
-      this.ambient = player;
-    } catch (_error) {
-      this.ambient = null;
-    }
-  },
-
-  playAmbient() {
-    if (!this.ambient || !this.ambientOn) {
-      return;
-    }
-    try {
-      this.ambient.play();
-    } catch (_error) {}
-  },
-
-  pauseAmbient() {
-    if (!this.ambient) {
-      return;
-    }
-    try {
-      this.ambient.pause();
-    } catch (_error) {}
-  },
-
-  setAmbient(on) {
-    this.ambientOn = !!on;
-    try {
-      wx.setStorageSync(AMBIENT_STORE_KEY, this.ambientOn ? 1 : 0);
-    } catch (_error) {}
-    if (this.ambientOn) {
-      this.playAmbient();
-    } else {
-      this.pauseAmbient();
-    }
-  },
-
-  disposeAmbient() {
-    if (!this.ambient) {
-      return;
-    }
-    try {
-      this.ambient.stop();
-      this.ambient.destroy();
-    } catch (_error) {}
-    this.ambient = null;
-  },
-
   playSfx(name) {
     if (SFX_ENABLED[name] === false) {
       return;
@@ -1403,8 +1229,8 @@ export default {
     const mode = this.data.mode;
     const code = event.code;
 
-    if (phase === 'calib' || phase === 'probe') {
-      // 开局倒计时期间提供两个重置入口(游戏中按键另有用途)
+    if (phase === 'calib') {
+      // 开局定零期间提供两个重置入口(游戏中按键另有用途)
       if (code === 'ArrowUp') {
         event.preventDefault();
         try {
@@ -1413,12 +1239,15 @@ export default {
         this.loadLevel(0);
         this.setData({ statusText: '已重置进度 · 从第 1 关开始' });
       } else if (code === 'ArrowDown' && mode === 'head') {
+        // 上下反了就后滑一下直接翻转:没有提示文字,就得一按见效
         event.preventDefault();
+        const next = -(this.storedSign || HEAD_TUNING.pitchSign);
+        this.storedSign = next;
         try {
-          wx.removeStorageSync(SIGN_STORE_KEY);
+          wx.setStorageSync(SIGN_STORE_KEY, next);
         } catch (_error) {}
-        this.storedSign = 0;
-        this.setData({ statusText: '已重置方向 · 稍后请按提示低头' });
+        this.headCtl.setPitchSign(next);
+        this.setData({ statusText: '上下方向已翻转' });
       } else if (code === 'Enter') {
         // 校准中忽略单击,保持采样干净
         event.preventDefault();
@@ -1480,7 +1309,7 @@ export default {
         this.playSfx('key');
         // 借这一下解除熔断并开启语音
         this.startVoiceRecognition(true);
-        this.beginCalibration(CALIB_SECONDS_RECENTER);
+        this.beginCalibration(CALIB_MAX_SECONDS_RECENTER);
       } else if (code === 'ArrowUp') {
         event.preventDefault();
         this.undoMove();
@@ -1537,14 +1366,14 @@ export default {
         </view>
         <view class="side-item" ink:if="{{ mode === 'head' }}">
           <text class="side-key">选择关卡</text>
-          <text class="side-val">说选关</text>
+          <text class="side-val">说选择关卡</text>
         </view>
         <view class="side-item" ink:if="{{ mode === 'head' }}">
           <text class="side-key">重开游戏</text>
           <text class="side-val">说重新游戏</text>
         </view>
         <view class="side-item" ink:if="{{ mode === 'head' }}">
-          <text class="side-key">校准/语音</text>
+          <text class="side-key">对准/语音</text>
           <text class="side-val">单击</text>
         </view>
         <view class="side-item" ink:if="{{ mode === 'head' }}">
@@ -1566,7 +1395,7 @@ export default {
         </view>
         <view class="side-item" ink:if="{{ mode === 'keys' }}">
           <text class="side-key">选择关卡</text>
-          <text class="side-val">说选关</text>
+          <text class="side-val">说选择关卡</text>
         </view>
         <view class="side-item" ink:if="{{ mode === 'keys' }}">
           <text class="side-key">重开游戏</text>
@@ -1581,7 +1410,7 @@ export default {
 
         <view class="side-item">
           <text class="side-key">头部</text>
-          <text class="side-val side-state">{{ mode === 'head' ? (headReady ? '可移动' : '等待校准') : '按键模式' }}</text>
+          <text class="side-val side-state">{{ mode === 'head' ? (headReady ? '可移动' : '稍停一下') : '按键模式' }}</text>
         </view>
         <view class="side-item">
           <text class="side-key">语音</text>
@@ -1642,18 +1471,15 @@ export default {
       <text class="status-text">{{ statusText }}</text>
     </view>
 
-    <view class="guide-wrap">
-      <view class="guide-box {{ guideShow ? 'guide-on' : '' }} {{ guideDone ? 'guide-box-done' : '' }}">
-        <text class="guide-main {{ guideBig ? 'guide-main-big' : '' }}">{{ guideText }}</text>
-        <text class="guide-sub" ink:if="{{ guideSub }}">{{ guideSub }}</text>
-      </view>
-    </view>
-
     <view class="overlay" ink:if="{{ phase === 'select' }}">
       <view class="select-panel">
         <view class="select-head">
           <text class="select-title">选择关卡</text>
-          <text class="select-progress">已通关 {{ unlockedText }}</text>
+          <view class="select-meta">
+            <text class="select-progress">已通关 {{ unlockedText }}</text>
+            <!-- 就绪点:亮 = 摇头可选,灭 = 头控锁定中(收回停稳片刻自动解锁) -->
+            <view class="select-dot {{ headReady ? 'select-dot-on' : '' }}" ink:if="{{ mode === 'head' }}"></view>
+          </view>
         </view>
 
         <view class="level-grid">
@@ -1669,11 +1495,12 @@ export default {
               <view class="lock-body"></view>
             </view>
             <view class="level-current" ink:if="{{ item.current }}"></view>
+            <view class="level-bar" ink:if="{{ item.focus }}"></view>
           </view>
         </view>
 
         <text class="select-info">{{ selectInfo }}</text>
-        <text class="select-hint">左右摇头选关 · 上下换行 · 单击进入 · 说「第 N 关」直接开始</text>
+        <text class="select-hint">左右摇头选关 · 上下摇头换行 · 单击进入 · 说「返回」退出</text>
       </view>
     </view>
 
@@ -1757,15 +1584,18 @@ export default {
   color: var(--g48);
 }
 
-/* 就绪点:亮 = 可走,灭 = 锁定中 */
+/* 顶部就绪点:亮 = 可以走,灭 = 不能走。这是唯一的头控状态提示 */
 .ready-dot {
-  width: 5px;
-  height: 5px;
-  border-radius: 3px;
-  background-color: var(--g24);
+  width: 10px;
+  height: 10px;
+  border-radius: 5px;
+  border: 1px solid var(--g48);
+  background-color: transparent;
+  transition: background-color 120ms linear;
 }
 
 .ready-on {
+  border-color: var(--g100);
   background-color: var(--g100);
 }
 
@@ -1983,66 +1813,6 @@ export default {
   height: 18px;
 }
 
-/* 顶部提示横幅(自动校准完成 / 手动校准倒计时) */
-/* 居中提示:校准倒计时用大数字,其余为短句 */
-.guide-wrap {
-  position: absolute;
-  left: 0;
-  top: 0;
-  width: 480px;
-  height: 352px;
-  display: flex;
-  justify-content: center;
-  align-items: center;
-}
-
-.guide-box {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 4px;
-  min-width: 150px;
-  padding: 14px 26px;
-  background-color: rgba(0, 0, 0, 0.9);
-  border: 1px solid var(--g72);
-  border-radius: 6px;
-  opacity: 0;
-  transition: opacity 150ms;
-}
-
-.guide-on {
-  opacity: 1;
-}
-
-.guide-box-done {
-  border-color: var(--g100);
-  background-color: var(--g12);
-}
-
-.guide-main-big {
-  font-family: monospace;
-  font-size: 46px;
-  line-height: 52px;
-  font-weight: 500;
-}
-
-.guide-sub {
-  font-family: sans-serif;
-  font-size: 12px;
-  line-height: 16px;
-  color: var(--g72);
-  text-align: center;
-}
-
-.guide-main {
-  font-family: sans-serif;
-  font-size: 16px;
-  line-height: 20px;
-  font-weight: 500;
-  color: var(--g100);
-  text-align: center;
-}
-
 .deadlock-chip {
   display: flex;
   align-items: center;
@@ -2097,7 +1867,7 @@ export default {
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
   width: 448px;
   padding: 14px 16px;
   background-color: rgba(0, 0, 0, 0.92);
@@ -2121,19 +1891,39 @@ export default {
   color: var(--g100);
 }
 
+.select-meta {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 6px;
+}
+
 .select-progress {
   font-family: monospace;
   font-size: 11px;
   color: var(--g48);
 }
 
-/* 两行 × 5 列:方块 68px,列间 17px,行间 10px */
+.select-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 3px;
+  border: 1px solid var(--g48);
+  transition: background-color 120ms linear;
+}
+
+.select-dot-on {
+  border-color: var(--g100);
+  background-color: var(--g100);
+}
+
+/* 三行 × 5 列 = 15 关:方块 68×54,列间 17px,行间 8px(3 行也放得下 352px 屏) */
 .level-grid {
   display: flex;
   flex-direction: row;
   flex-wrap: wrap;
   justify-content: center;
-  gap: 10px 17px;
+  gap: 8px 17px;
   width: 100%;
 }
 
@@ -2144,7 +1934,7 @@ export default {
   justify-content: center;
   align-items: center;
   width: 68px;
-  height: 60px;
+  height: 54px;
   border: 1px solid var(--g24);
   border-radius: 6px;
   box-sizing: border-box;
@@ -2160,10 +1950,21 @@ export default {
   border-color: var(--g24);
 }
 
+/* 选中态是全页唯一强焦点:2px 全亮描边 + 底填充 + 底部实心指示条 */
 .level-focus {
   border-width: 2px;
   border-color: var(--g100);
-  background-color: var(--g12);
+  background-color: var(--g24);
+}
+
+.level-bar {
+  position: absolute;
+  left: 12px;
+  top: 46px;
+  width: 40px;
+  height: 3px;
+  border-radius: 2px;
+  background-color: var(--g100);
 }
 
 .level-num {
@@ -2180,6 +1981,11 @@ export default {
 
 .level-focus .level-num {
   color: var(--g100);
+  font-weight: 700;
+}
+
+.level-focus .level-best {
+  color: var(--g72);
 }
 
 .level-best {

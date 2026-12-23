@@ -76,7 +76,8 @@ globalThis.SpeechRecognition = class {
   }
 };
 
-// AudioPlayer 存根:记录氛围音播放/暂停
+// AudioPlayer 存根:背景音乐已移除,这里留作"警戒线"——
+// 一旦页面又构造了常驻播放器,ambientLog 就不为空,下面的断言会失败
 const ambientLog = [];
 globalThis.__AudioPlayerStub = class {
   constructor() {
@@ -98,6 +99,8 @@ globalThis.__AudioPlayerStub = class {
   }
   destroy() {}
 };
+// 全局回退路径也挂上,免得页面绕开模块导入偷偷起一个播放器
+globalThis.AudioPlayer = globalThis.__AudioPlayerStub;
 
 // wx 存根:模拟本地存储,供页面代码使用并供断言检查
 const __store = {};
@@ -247,12 +250,9 @@ page.sfx = null;
 page.sfxPrefix = null;
 page.initSfx();
 
-// 氛围音:随进入游戏自动播放,可语音开关并持久化
-check('ambient starts with game', ambientLog.includes('play'));
-page.setAmbient(false);
-check('ambient can be muted', page.ambientOn === false && __store['sokoban.ambient'] === 0 && ambientLog.at(-1) === 'pause');
-page.setAmbient(true);
-check('ambient can be resumed', page.ambientOn === true && __store['sokoban.ambient'] === 1 && ambientLog.at(-1) === 'play');
+// 背景音乐已整体移除:不应再有任何常驻播放器(眼镜是佩戴设备,长响的垫音是负担)
+check('no background music player', ambientLog.length === 0 && page.ambient === undefined);
+check('no music storage key', __store['sokoban.ambient'] === undefined);
 
 // 语音控制:进关后自动监听,"向上"与镜腿移动走同一条游戏逻辑
 page.onLoad({ level: 1 });
@@ -341,45 +341,33 @@ check('resume from saved progress', page.data.levelNo === '03');
 page.onLoad({ level: 99 });
 check('bad query falls back to progress', page.data.levelNo === '03');
 
-// ---- 头控模式:开局即校准(零点击)+ 首次低头校准 ----
+// ---- 头控模式:开局即定零(零点击),屏幕上不出任何校准文字 ----
 page.onLoad({});
 page.data.mode = 'head';
 page.lastPose = FAKE_POSE; // 模拟已收到姿态数据
 page.beginSession();       // 等价于 head 模式下 onLoad 的自动开局
 
 check('head session enters calib without click', page.data.phase === 'calib');
-check(
-  'countdown shows big centered number',
-  page.data.guideShow === true && page.data.guideBig === true && page.data.guideText === '3' && page.data.guideSub.indexOf('请目视前方') === 0
-);
+// 定零期间:就绪点灭(=不能走),且页面上没有任何 guide 字段残留
+check('calib turns the ready dot off', page.data.headReady === false);
+check('no guide fields left on page data', page.data.guideText === undefined && page.data.guideShow === undefined);
 
 e = key('Enter'); // 倒计时期间单击被忽略
 page.onKeyUp(e);
 check('click ignored during calib', page.data.phase === 'calib' && e.prevented);
 
 await sleep(1150);
-check('countdown ticks to 2', page.data.guideText === '2' && page.data.guideBig === true);
+check('still calibrating at 1s', page.data.phase === 'calib' && page.data.headReady === false);
 
-await sleep(2200); // 累计约 3.3s:首次使用,进入低头校准
-check('calib finishes into probe', page.data.phase === 'probe');
-check('probe prompts on banner', page.data.guideShow === true && page.data.guideText === '请低头看向地面');
+// 首次使用也不再有低头校准这一步:定零走完直接开玩
+await sleep(2200);
+check('calib finishes straight into play', page.data.phase === 'play');
+check('play turns the ready dot on', page.data.headReady === true);
 
-// 模拟低头:原始垂直信号 +12,连续 3 帧
-page.probeDetect(12);
-page.probeDetect(12);
-check('probe needs consecutive frames', page.data.phase === 'probe');
-page.probeDetect(12);
-check('probe learns sign and starts', page.data.phase === 'play');
-check('probe stored sign -1', __store[SIGN_KEY] === -1);
-check('probe done hint', page.data.statusText.indexOf('方向校准完成') === 0);
-
-// 游戏中单击 => 2 秒重新校准:顶部横幅倒计时,棋盘保持可见
+// 游戏中单击 => 重新校准(停稳即完成,最长 2 秒兜底),无任何提示层,棋盘保持可见
 e = key('Enter');
 page.onKeyUp(e);
-check(
-  'recenter uses centered countdown',
-  page.data.phase === 'calib' && page.data.guideShow === true && page.data.guideText === '2' && page.data.guideBig === true
-);
+check('recenter enters calib silently', page.data.phase === 'calib' && page.data.headReady === false);
 
 // 校准中切后台 => 回到开始页(介绍面板重新显示)
 // 校准中切后台:回到前台自动重新校准,不再退回开始页
@@ -388,22 +376,50 @@ check('hide during calib schedules restart', page.needRestartSession === true);
 page.onShow();
 check('show after interrupted calib recalibrates', page.data.phase === 'calib' && page.needRestartSession !== true);
 
-// ---- 已学习方向:再次开局跳过低头校准 ----
+// ---- 上下反了:开局后滑直接翻转方向并记住(没有提示文字,必须一按见效)----
 page.onLoad({});
 page.data.mode = 'head';
 page.lastPose = FAKE_POSE;
 page.beginSession();
+const signBefore = page.storedSign || -1;
+page.onKeyUp(key('ArrowDown'));
+check('swipe back flips vertical sign', page.storedSign === -signBefore && __store[SIGN_KEY] === -signBefore);
+check('flip gives transient feedback', page.data.statusText === '上下方向已翻转');
+page.onKeyUp(key('ArrowDown'));
+check('flipping twice returns to original', page.storedSign === signBefore);
 await sleep(3400);
-check('stored sign skips probe', page.data.phase === 'play');
+check('calib still completes into play', page.data.phase === 'play');
 
-// ---- 每关开局校准(头控模式,顶部横幅倒计时) ----
+// ---- 每关开局重新定零(头控模式,全程无文字提示)----
+// 注:Node 环境没有传感器姿态流,这里走的是"一直等不到停稳"的兜底超时路径,
+// 所以仍要等满 3 秒上限;真机上头一停稳(约半秒)就会提前完成(下一段测这个)
 page.nextLevel();
-check(
-  'head next level enters calib',
-  page.data.phase === 'calib' && page.data.guideText === '3' && page.data.guideBig === true
-);
+check('head next level enters calib', page.data.phase === 'calib' && page.data.headReady === false);
 await sleep(3400);
 check('level-start calib finishes into play', page.data.phase === 'play');
+
+// ---- 停稳即完成:有姿态流且头部稳定时,不等满 3 秒兜底就提前定零开玩 ----
+page.onLoad({});
+page.data.mode = 'head';
+page.sensor = { quaternion: [0, 0, 0, 1] }; // 恒定姿态 = 完全停稳
+page.beginSession();
+check('adaptive calib starts dark', page.data.phase === 'calib' && page.data.headReady === false);
+{
+  const t0 = Date.now();
+  let guard = 0;
+  while (page.data.phase === 'calib' && guard < 60) {
+    page.onSensorReading();
+    await sleep(30);
+    guard += 1;
+  }
+  const took = Date.now() - t0;
+  check('stable pose finishes calib early', page.data.phase === 'play', 'took=' + took + 'ms guard=' + guard);
+  check('early finish beats the 3s cap', took < 2000, 'took=' + took + 'ms');
+  check('ready dot lit right after early finish', page.data.headReady === true);
+  check('early finish calibrated the controller', page.headCtl.isCalibrated() === true);
+}
+page.cancelCalibration();
+page.sensor = null;
 
 // ---- 宿主焦点:失焦暂停头控 ----
 page.onHostBlur();
@@ -420,14 +436,15 @@ check('host blur during calib schedules restart', page.needRestartSession === tr
 page.onHostFocus();
 check('host focus recalibrates', page.data.phase === 'calib');
 
-// ---- 开局倒计时期间:后滑重置方向校准 ----
+// ---- 开局定零期间:后滑翻转上下方向并落盘 ----
 page.onLoad({});
 page.data.mode = 'head';
 page.beginSession();
+const signBeforeKey = page.storedSign || -1;
 e = key('ArrowDown');
 page.onKeyUp(e);
-check('calib swipe-back clears stored sign', !(SIGN_KEY in __store) && e.prevented);
-check('reset hint shown', page.data.statusText.indexOf('已重置方向') === 0);
+check('calib swipe-back flips stored sign', __store[SIGN_KEY] === -signBeforeKey && e.prevented);
+check('flip hint shown', page.data.statusText === '上下方向已翻转');
 
 // ---- 开局倒计时期间:前滑清除进度,从第 1 关开始 ----
 page.onLoad({ level: 4 });
@@ -441,14 +458,12 @@ check(
   page.data.levelNo === '01' && page.data.statusText.indexOf('已重置进度') === 0 && e.prevented
 );
 
-// ---- 顶部提示横幅状态机 ----
-page.cancelCalibration(); // 清掉上一段残留的倒计时,避免干扰横幅断言
-page.showGuide('need', '校准中 2', '');
-check('guide banner shows', page.data.guideShow === true && page.data.guideDone === false && page.data.guideText === '校准中 2');
-page.showGuide('done', '自动校准', '');
-check('guide done state', page.data.guideShow === true && page.data.guideDone === true && page.data.guideText === '自动校准');
-await sleep(1000);
-check('guide auto hides after done', page.data.guideShow === false && page.data.guideText === '');
+// ---- 居中提示已整体移除:状态只由顶部就绪点表达 ----
+page.cancelCalibration();
+check('showGuide is gone', typeof page.showGuide === 'undefined');
+check('probe flow is gone', typeof page.beginProbe === 'undefined' && typeof page.probeDetect === 'undefined');
+check('no guide markup in template', src.indexOf('guide-box') < 0 && src.indexOf('guide-wrap') < 0);
+check('ready dot is the only head indicator', src.indexOf('ready-dot') > 0);
 
 // 全部通关后,单击或语音“重新游戏”都从第 1 关重新开始
 page.data.mode = 'keys';
@@ -467,7 +482,29 @@ delete __store['sokoban.level'];
 page.onLoad({});
 page.data.mode = 'head';
 page.openSelect();
-check('select opens with 10 cards', page.data.phase === 'select' && page.data.levelCards.length === 10);
+check('select opens with 15 cards', page.data.phase === 'select' && page.data.levelCards.length === 15);
+// 选关面板必须放得进 480×352:加关卡最容易忘的就是格子高度,这里直接按样式算一遍
+{
+  const num = (re) => {
+    const m = src.match(re);
+    return m ? Number(m[1]) : NaN;
+  };
+  const cardW = num(/\.level-card\s*\{[^}]*width:\s*(\d+)px/);
+  const cardH = num(/\.level-card\s*\{[^}]*height:\s*(\d+)px/);
+  const rowGap = num(/\.level-grid\s*\{[^}]*gap:\s*(\d+)px/);
+  const colGap = num(/\.level-grid\s*\{[^}]*gap:\s*\d+px\s+(\d+)px/);
+  const panelGap = num(/\.select-panel\s*\{[^}]*gap:\s*(\d+)px/);
+  const panelW = num(/\.select-panel\s*\{[^}]*width:\s*(\d+)px/);
+  const padY = num(/\.select-panel\s*\{[^}]*padding:\s*(\d+)px/);
+  const padX = num(/\.select-panel\s*\{[^}]*padding:\s*\d+px\s+(\d+)px/);
+  const cols = 5;
+  const rows = Math.ceil(page.data.levelCards.length / cols);
+  // 标题行 20 + 信息行 16 + 提示行 13,四段之间 3 个 gap
+  const h = padY * 2 + 20 + 16 + 13 + panelGap * 3 + rows * cardH + (rows - 1) * rowGap;
+  const w = cols * cardW + (cols - 1) * colGap;
+  check('select panel fits 352px height', Number.isFinite(h) && h <= 352, 'height=' + h);
+  check('level grid fits panel width', Number.isFinite(w) && w <= panelW - padX * 2, 'grid=' + w);
+}
 check('only level 1 unlocked initially', page.data.levelCards[0].locked === false && page.data.levelCards[1].locked === true);
 check('locked card shows in info', page.data.levelCards[9].locked === true);
 
@@ -505,7 +542,7 @@ page.recordClear(0, 20, 8);
 check('worse score does not overwrite', page.best['1'].m === 12);
 page.openSelect();
 check('cleared card shows best', page.data.levelCards[0].best === '12' && page.data.levelCards[1].locked === false);
-check('progress text updated', page.data.unlockedText === '1/10');
+check('progress text updated', page.data.unlockedText === '1/15');
 
 // 中文数字语音选关
 page.onLoad({});
@@ -520,6 +557,84 @@ voice3.emitResult('选关');
 check('voice opens select', page.data.phase === 'select');
 voice3.emitResult('返回');
 check('voice leaves select', page.data.phase !== 'select');
+
+// ---- 老存档兼容:只写过关卡进度、没有解锁记录时,当前关必须算已解锁 ----
+// (真机现象:人在第 4 关,选关页却把第 4 关显示成锁着的)
+delete __store['sokoban.unlocked'];
+delete __store['sokoban.best'];
+__store['sokoban.level'] = 4;
+page.onLoad({});
+check('legacy save resumes current level', page.data.levelNo === '04');
+check('legacy save unlocks up to current', page.unlocked >= 4 && __store['sokoban.unlocked'] >= 4);
+page.data.mode = 'head';
+page.openSelect();
+check('cursor starts on current level', page.data.selectIndex === 3 && page.data.levelCards[3].focus === true);
+check('current level is not locked', page.data.levelCards[3].locked === false);
+check('info describes current level', page.data.selectInfo.indexOf('第 4 关') === 0);
+
+// 光标不再首尾循环:第 1 关再向左会停住(否则一步跳到第 10 关,看起来像选错了)
+page.refreshSelectCursor(0);
+page.moveSelect('left');
+check('left at first level does not wrap', page.data.selectIndex === 0);
+page.refreshSelectCursor(14);
+page.moveSelect('right');
+check('right at last level does not wrap', page.data.selectIndex === 14);
+page.moveSelect('down');
+check('down on last row stays', page.data.selectIndex === 14);
+page.refreshSelectCursor(2);
+page.moveSelect('up');
+check('up on first row stays', page.data.selectIndex === 2);
+page.moveSelect('down');
+check('down goes to second row', page.data.selectIndex === 7);
+page.moveSelect('up');
+check('up returns to first row', page.data.selectIndex === 2);
+
+// ---- 选关页只认头控:任何语音选关都不该动光标(识别错一句就跳关太危险) ----
+page.refreshSelectCursor(3);
+page.onVoiceResult({ resultIndex: 0, results: [[{ transcript: '第六关' }]] });
+check('voice level does not move cursor in select', page.data.selectIndex === 3 && page.data.phase === 'select');
+page.onVoiceResult({ resultIndex: 0, results: [[{ transcript: '八' }]] });
+check('bare number does not move cursor', page.data.selectIndex === 3);
+page.onVoiceResult({ resultIndex: 0, results: [[{ transcript: '左' }]] });
+check('voice direction does not move cursor', page.data.selectIndex === 3);
+page.onVoiceResult({ resultIndex: 0, results: [[{ transcript: '确定' }]] });
+check('voice confirm does not enter level', page.data.phase === 'select' && page.data.selectIndex === 3);
+check('select tells user to use head', page.data.voiceStatus === '选关请摇头');
+// 头控仍然是唯一入口,单击进入
+page.moveSelect('right');
+check('head still moves cursor in select', page.data.selectIndex === 4);
+page.refreshSelectCursor(1);
+page.onKeyUp(key('Enter'));
+check('click enters highlighted level', page.data.levelNo === '02' && page.data.phase !== 'select');
+page.cancelCalibration();
+// 「返回」保留:否则选关页没有退出兜底
+page.openSelect();
+page.onVoiceResult({ resultIndex: 0, results: [[{ transcript: '返回' }]] });
+check('voice back still leaves select', page.data.phase !== 'select');
+page.cancelCalibration();
+
+// 游戏中说未解锁的关号:留在原地并给出提示,不打断当前这一关
+page.data.phase = 'play';
+page.onVoiceResult({ resultIndex: 0, results: [[{ transcript: '第十关' }]] });
+check(
+  'locked level during play does not jump',
+  page.data.phase === 'play' && page.data.levelNo === '02' && page.data.statusText.indexOf('还锁着') > 0
+);
+
+// 每一关都要能在棋盘区域里画得下,且棋子留白后仍有可见实体(加关卡最容易踩这个)
+{
+  let minCell = 99;
+  let bad = '';
+  for (let i = 0; i < 15; i += 1) {
+    page.loadLevel(i);
+    const { cell, piecePad, boardW, boardH, levelName } = page.data;
+    minCell = Math.min(minCell, cell);
+    if (cell < 16 || cell - piecePad * 2 < 8 || boardW > 318 || boardH > 266) {
+      bad += ' ' + levelName + '(cell=' + cell + ' ' + boardW + 'x' + boardH + ')';
+    }
+  }
+  check('every level fits the board area', bad === '', 'minCell=' + minCell + bad);
+}
 
 // 生命周期清理不抛错
 page.onHide();
